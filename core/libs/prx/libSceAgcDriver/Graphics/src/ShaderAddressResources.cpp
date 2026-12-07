@@ -1,8 +1,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/AddressStoreBounds.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "BindlessImageAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <set>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -187,10 +194,63 @@ bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint
     return reportOnly;
 }
 
+struct AddressStoreProofs {
+    std::mutex mutex;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> proven;
+    std::set<std::tuple<std::uint64_t, std::uint64_t, std::uintptr_t, std::size_t>> attempted;
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(AddressStoreRefusal::Count)> outcomes{};
+    std::atomic<std::uint64_t> keptReadOnly{0};
+    std::atomic<std::uint64_t> provenUnset{0};
+};
+
+AddressStoreProofs& addressStoreProofs() {
+    static AddressStoreProofs proofs;
+    return proofs;
+}
+
+bool keptReadOnlyByProof(const ShaderRecompiler::SharedSpirv& spirv) {
+    auto& proofs = addressStoreProofs();
+    const auto hash = spirv.ContentHash();
+    {
+        std::lock_guard lock(proofs.mutex);
+        if (!proofs.proven.contains({hash.low, hash.high})) return false;
+    }
+    const bool enabled = RuntimeSwitches::Set(RuntimeSwitch::AddressStoreBounds);
+    (enabled ? proofs.keptReadOnly : proofs.provenUnset).fetch_add(1, std::memory_order_relaxed);
+    return enabled;
+}
+
 }
 
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv) {
     return storesThroughAddressesCached(spirv);
+}
+
+void NoteAddressStoreCode(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> code) {
+    if (code.empty() || !storesThroughAddressesCached(result.spirv)) return;
+    auto& proofs = addressStoreProofs();
+    const auto hash = result.spirv.ContentHash();
+    {
+        std::lock_guard lock(proofs.mutex);
+        if (proofs.proven.contains({hash.low, hash.high}) || !proofs.attempted.insert({hash.low, hash.high, reinterpret_cast<std::uintptr_t>(code.data()), code.size()}).second) return;
+    }
+    const auto sites = SpirvAddressStoreSites(result.spirv.Words());
+    const auto outcome = sites.has_value() ? ProveAddressStoresAbove(code, *sites, ShaderRecompiler::BdaAbi::WrittenAddressLimit) : AddressStoreRefusal::Sites;
+    proofs.outcomes[static_cast<std::size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
+    if (outcome != AddressStoreRefusal::None) return;
+    std::lock_guard lock(proofs.mutex);
+    proofs.proven.insert({hash.low, hash.high});
+}
+
+void ReportAddressStoreBounds() {
+    auto& proofs = addressStoreProofs();
+    std::size_t proven = 0;
+    {
+        std::lock_guard lock(proofs.mutex);
+        proven = proofs.proven.size();
+    }
+    const auto outcome = [&](AddressStoreRefusal refusal) { return static_cast<unsigned long long>(proofs.outcomes[static_cast<std::size_t>(refusal)].load(std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[addrbounds] address-store builds whose stores are proven above every leased region (cumulative, APS5_ADDRESS_STORE_BOUNDS %s): %llu kept read-only, %llu proven while unset; %zu storing modules proven; module and code proofs: %llu proven, %llu refused without sites, %llu undecodable, %llu with an indirect branch, %llu at an instruction other than a flat or global store, %llu unbounded\n", RuntimeSwitches::Set(RuntimeSwitch::AddressStoreBounds) ? "set" : "unset", static_cast<unsigned long long>(proofs.keptReadOnly.load(std::memory_order_relaxed)), static_cast<unsigned long long>(proofs.provenUnset.load(std::memory_order_relaxed)), proven, outcome(AddressStoreRefusal::None), outcome(AddressStoreRefusal::Sites), outcome(AddressStoreRefusal::Decode), outcome(AddressStoreRefusal::IndirectBranch), outcome(AddressStoreRefusal::Instruction), outcome(AddressStoreRefusal::Bound));
 }
 
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
@@ -261,6 +321,19 @@ bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t se
 }
 
 void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+    checkAddressBindings(shaders);
+    if (usesBda) {
+        Require(context.bufferDeviceAddress, "buffer device address is not enabled");
+        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+        guestMemory.AcquireRegistered();
+        if (!bdaReadOnly) guestMemory.AllowAddressStores();
+        const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
+        if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
+    }
+}
+
+void ShaderResources::checkAddressBindings(std::span<const CompiledShader> shaders) {
     static const bool loopGuarded = std::getenv("APS5_LOOP_GUARD") != nullptr;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
@@ -281,22 +354,46 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         Require(shader.program->bdaAbiVersion == (faults == 0 ? 0u : ShaderRecompiler::BdaAbi::Version), "incompatible BDA ABI version");
         // Rect-list validation needs a fault buffer, but never accesses guest addresses.
         usesBda = usesBda || tables != 0;
-        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
+        if (tables != 0 && storesThroughAddressesCached(shader.program->spirv) && !keptReadOnlyByProof(shader.program->spirv)) bdaReadOnly = false;
         usesFaultBuffer = usesFaultBuffer || faults != 0;
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
         faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded || shader.program->loopGuarded));
         loopGuardedProgram = loopGuardedProgram || (faults != 0 && shader.program->loopGuarded);
     }
     if (loopGuardedProgram) CheckLoopGuardDumpSetting();
-    if (usesBda) {
-        Require(context.bufferDeviceAddress, "buffer device address is not enabled");
-        static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-        guestMemory.AcquireRegistered();
+}
+
+void ShaderResources::prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
+    const auto start = std::chrono::steady_clock::now();
+    checkAddressBindings(shaders);
+    if (!usesBda) return;
+    Require(context.bufferDeviceAddress, "buffer device address is not enabled");
+    if (const auto refused = guestMemory.AcquireRegisteredUnordered(); refused.has_value()) {
+        NoteSplitFallback(*refused, 0);
+        return;
+    }
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    const auto elapsedUs = [&] { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count(); };
+    try {
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
+        buildPrepare(shaders, nullptr, 0, 0, 0);
+    } catch (...) {
+        splitState = SplitState::Abandoned;
+        NoteSplitFallback(SplitFallback::Threw, elapsedUs());
+        return;
     }
+    if (!guestMemory.UnorderedIntact()) {
+        splitState = SplitState::Abandoned;
+        NoteSplitFallback(SplitFallback::Dissolved, elapsedUs());
+        return;
+    }
+    unlockedPrepare = true;
+    splitState = SplitState::Prepared;
+    splitPrepareUs = elapsedUs();
+    NoteSplitPrepared();
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {

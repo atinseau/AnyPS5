@@ -231,6 +231,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         bool bump = true;
         std::uint64_t since = 0;
         ~EpochPoint() {
+            Graphics::Recorder::NoteQueueOrdered(queue);
             if (bump && since == 0 && inherit) since = driver->storeOrderingSince(packet, address, bytes, received, queue);
             if (bump) bumpWaitEpoch(address, bytes, since);
         }

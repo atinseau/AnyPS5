@@ -184,13 +184,14 @@ public:
     static std::uint32_t PeekUnorderedDispatch();
     VkCommandBuffer OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped);
     void DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses);
+    VkAccessFlags RecordDispatchTrailingBarrier(VkCommandBuffer commands);
     VkCommandBuffer RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess);
     void OpenBatch() { ensureOpen(); }
     bool RunOpen() const { return open != nullptr && open->deferredDispatchQueue != 0; }
     void AfterRun(std::function<void(Recorder&)> work);
     bool CloseRunOwing(const void* owner);
     struct OverlapStatistics {
-        std::uint64_t deferred, overlapped, flushed;
+        std::uint64_t deferred, overlapped, flushed, offered, refused, hostlessTrails, hostReadsAtSubmit;
     };
     static OverlapStatistics OverlapCounts();
     struct DrawPassStart {
@@ -310,7 +311,31 @@ public:
     void NoteStampedWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static constexpr std::int16_t ReachValue = -2;
     void NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
+    struct ReachSource {
+        std::uint64_t program = 0;
+        std::uint64_t variant = 0;
+        std::uint64_t module = 0;
+        std::uint64_t threads = 0;
+    };
+    struct ReachNoter {
+        ReachSource source;
+        std::uint64_t dispatch = 0;
+        std::uint64_t serial = 0;
+        std::uint32_t queue = 0;
+        std::uint32_t opcode = 0;
+        std::uint64_t generation = 0;
+    };
+    std::uint64_t NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const ReachSource& source);
+    static void NoteReachWritten(std::uint64_t dispatch, std::span<const std::pair<std::uint64_t, std::uint64_t>> pages);
     bool PendingWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
+    struct ReachOrder {
+        std::uint32_t queue = 0;
+        std::uint64_t ordered = 0;
+    };
+    static constexpr std::uint32_t OrderedQueues = 256;
+    static void NoteQueueOrdered(std::uint32_t queue);
+    static std::uint64_t UnorderedReachSkips(std::size_t site);
+    bool OrderedWriteOverlaps(std::uint64_t address, std::size_t bytes, const ReachOrder& order) const;
     bool PendingStoreOverlaps(std::uint64_t address, std::size_t bytes) const;
     // Whether no unfinished batch writes the range any more: no open-batch overlap, and every
     // overlapping in-flight batch's fence has signaled (its in-place GPU stores are final in host
@@ -391,6 +416,15 @@ public:
         std::size_t batchesToFinish;
     };
     std::optional<PendingWriteInfo> DescribePendingWrite(std::uint64_t address, std::size_t bytes) const;
+    static constexpr std::uint64_t LargeNoteBytes = std::uint64_t{256} << 20u;
+    struct PendingWriteSources {
+        std::uint64_t newestWithoutReach = 0;
+        std::uint64_t newestWithoutLarge = 0;
+        ReachNoter newestReach;
+        std::size_t reachNoters = 0;
+        bool reachOneProgram = true;
+    };
+    PendingWriteSources DescribePendingWriteSources(std::uint64_t address, std::size_t bytes) const;
     // Ends and submits the open batch without waiting.
     void Submit();
     void HoldNextSubmit(VkSemaphore semaphore, std::uint64_t value);
@@ -473,7 +507,7 @@ public:
     // completions run under it, so other queues do not queue behind a CPU read's wait. Inside a
     // batch's completion action no wait is made at all: every batch still in flight was recorded
     // after the completing one, and its store is that batch's in-order write (see Recorder.cpp).
-    void SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked = false);
+    void SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked = false, const ReachOrder* order = nullptr);
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
     std::uint64_t Submissions() const { return submissions; }
@@ -613,6 +647,10 @@ public:
     // validation instead of one per run, and every test sees the same snapshot (design13 R1's p0).
     using WriteRanges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     static std::shared_ptr<const WriteRanges> PendingWriteSnapshot();
+    std::shared_ptr<const WriteRanges> PendingWriteCover() const;
+    static bool DefaultFlushHook();
+    static std::span<const std::pair<std::uint64_t, std::uint64_t>> ThreadQueuedLabelRanges();
+    static std::uint64_t ThreadHookActions();
     static bool SnapshotOverlaps(const WriteRanges* snapshot, std::uint64_t address, std::size_t bytes);
     // A label behind pending completions (CPU write-backs the label must not precede): stored to
     // guest memory by a completion action appended to the open batch, or to the newest in-flight
@@ -804,6 +842,23 @@ public:
     // An entry is overwritten once the batch CompletedRingSize serials later finishes.
     static constexpr std::size_t CompletedRingSize = 512;
     std::vector<Completed> CompletedBatches(std::uint64_t afterSerial, std::uint64_t throughSerial, std::size_t& missing) const;
+    struct SyncWaitSplit {
+        std::uint64_t waits = 0;
+        std::uint64_t unstamped = 0;
+        double waitMs = 0;
+        double unstampedMs = 0;
+        std::array<double, 3> aheadMs{};
+        double targetMs = 0;
+        double gapMs = 0;
+        double restMs = 0;
+        std::uint64_t openTargets = 0;
+        double openTargetMs = 0;
+        double openEarlierMs = 0;
+        std::uint64_t aloneWaits = 0;
+        double aloneWaitMs = 0;
+        double aloneTargetMs = 0;
+    };
+    static SyncWaitSplit SyncWaitSplitFor(bool queueZero);
     // The newest submitted serial and its vkQueueSubmit time (ring mutex only).
     std::uint64_t NewestSubmitted(std::chrono::steady_clock::time_point* submittedAt = nullptr) const;
     // In-flight batches whose fence has not signaled (one status query each); under the mutex.
@@ -848,6 +903,12 @@ private:
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
         std::vector<std::int64_t> writeWords;
+        struct ReachSpan {
+            std::size_t first;
+            std::size_t end;
+            ReachNoter noter;
+        };
+        std::vector<ReachSpan> reachSpans;
         // In-place reads (see NotePendingRead), dying with the batch: a finished batch's reads are done.
         struct Read {
             std::uint64_t begin;
@@ -874,6 +935,7 @@ private:
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
         std::uint32_t queue = 0xffffffffu;
         std::chrono::steady_clock::time_point submittedAt{};
+        std::chrono::steady_clock::time_point openedAt{};
         VkQueryPool queries = VK_NULL_HANDLE;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
@@ -1101,7 +1163,7 @@ private:
     // The unlocked wait of SyncThrough(waitUnlocked): the target batch (submitting the open one when
     // it is the target), the timeline wait with the mutex released, then the completions up to it.
     // Returns false when the locked path must run instead (no timeline, nested acquisition, off).
-    bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site);
+    bool syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int source, const void* site, const ReachOrder* order);
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
@@ -1109,6 +1171,7 @@ private:
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;
     static bool overlaps(const Batch& batch, std::uint64_t address, std::uint64_t end);
+    static bool orderedOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, const ReachOrder* order);
     static std::optional<ReadKind> readOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, std::optional<ReadKind> only = std::nullopt);
     static std::vector<std::pair<std::uint64_t, std::uint64_t>> notedReads(const Batch& batch);
     bool signaled(const Batch& batch) const;

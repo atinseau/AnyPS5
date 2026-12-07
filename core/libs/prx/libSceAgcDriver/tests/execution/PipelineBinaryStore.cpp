@@ -304,6 +304,26 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "1");
         SetEnvironment("APS5_PIPELINE_BINARY_STORE", mode == "--off" ? "0" : "1");
         if (mode == "--full") SetEnvironment("APS5_PIPELINE_BINARY_STORE_MAX_MIB", "0");
+        if (mode == "--prefer-cache") {
+            SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
+            SetEnvironment("APS5_PIPELINE_BINARY_STORE", "0");
+            Block block(BlockBytes);
+            {
+                const auto device = OpenVulkanTestDevice();
+                if (!device) return VulkanTestSkipped;
+                static_cast<void>(Dispatch(*device, block, "the dispatch that seeds the Vulkan cache"));
+                device->SavePipelineCache();
+            }
+            SetEnvironment("APS5_PIPELINE_BINARY_STORE", "1");
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "the device using the Vulkan cache could not be opened");
+            if (device->PipelineBinaryStoreStatus() == StoreState::Unsupported) return VulkanTestSkipped;
+            static_cast<void>(Dispatch(*device, block, "the dispatch with an empty pack and a seeded Vulkan cache"));
+            const auto totals = Running(*device, "the device using the Vulkan cache");
+            Require(totals.misses != 0u && totals.cacheHits == totals.misses && totals.appended == 0u && totals.records == 0u, "the store recompiled a pipeline provided by the Vulkan cache: " + Summary(totals));
+            std::puts("pipeline binary store: a seeded Vulkan cache supplies compute pipelines before compilation for the pack");
+            return 0;
+        }
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;

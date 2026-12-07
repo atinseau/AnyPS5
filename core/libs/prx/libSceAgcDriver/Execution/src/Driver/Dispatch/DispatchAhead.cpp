@@ -122,8 +122,10 @@ bool OverlapsLabel(std::span<const ShaderRecompiler::MemoryRegion> regions, cons
 
 void Driver::resolveGroupAhead(const Submission& submission, const QueueState& live, std::size_t from) {
     static const bool allQueues = std::getenv("APS5_GROUP_CAPTURE_ALL_QUEUES") != nullptr;
+    static const bool keepCommitting = std::getenv("APS5_GROUP_AHEAD_KEEP_COMMITTING") != nullptr;
+    static const bool prefetchPlans = std::getenv("APS5_PREFETCH_RESOURCE_PLANS") != nullptr;
     if (!allQueues && submission.queue == 0) return;
-    if (submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
+    if (!keepCommitting && submission.queue == 0 && DrawPipeline::Depth() != 0 && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, (submission.commands[from] >> 8u) & 0xffu, "group_ahead");
     auto& resolved = resolvedAhead();
     const auto localDevice = device.Load();
     if (resolved.contains(from) || localDevice == nullptr) return;
@@ -199,7 +201,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                                     if (std::ranges::find(pendingShaders, registered->prepared.get()) == pendingShaders.end()) {
                                         pendingShaders.push_back(registered->prepared.get());
                                     }
-                                } else if (isEmpty && std::ranges::find(submittedShaders, registered->prepared.get()) == submittedShaders.end()) {
+                                } else if ((isEmpty || prefetchPlans) && std::ranges::find(submittedShaders, registered->prepared.get()) == submittedShaders.end()) {
                                     const auto codeOffset = static_cast<std::size_t>((address - registered->codeAddress) / sizeof(std::uint32_t));
                                     if (codeOffset < registered->code.size()) {
                                         try {
@@ -212,7 +214,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                                                 if (const auto reg = preview.shader.find(0x240u + i); reg != preview.shader.end()) userData[i] = reg->second;
                                             }
                                             const auto wave = (packet.back() & 0x8000u) != 0 ? 32u : 64u;
-                                            SubmitRegistrationPreparation([registered, localDevice, address, codeOffset, wave, compute, userData = std::move(userData), state = preview.shader]() mutable {
+                                            auto prepare = [registered, localDevice, address, codeOffset, wave, compute, userData = std::move(userData), state = preview.shader, isEmpty]() mutable {
                                                 std::vector<ShaderRecompiler::MemoryRegion> memory{{registered->codeAddress, std::as_bytes(std::span(registered->code))}};
                                                 if (!registered->header.empty()) memory.push_back({registered->headerAddress, registered->header});
                                                 ShaderRecompiler::RecompileRequest request{
@@ -221,8 +223,13 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                                                     localDevice->ComputeTarget(wave),
                                                     {0, 0, 0, 128}
                                                 };
-                                                try { static_cast<void>(InvocationFor(*registered, codeOffset, request)); } catch (const std::exception&) {}
-                                            }, registered->prepared.get());
+                                                try {
+                                                    const auto invocation = InvocationFor(*registered, codeOffset, request);
+                                                    if (!isEmpty) static_cast<void>(ShaderRecompiler::ResolveSource(invocation.Request()));
+                                                } catch (const std::exception&) {}
+                                            };
+                                            if (isEmpty) SubmitRegistrationPreparation(std::move(prepare), registered->prepared.get());
+                                            else SubmitRegistrationBackground(std::move(prepare));
                                         } catch (const std::exception&) {}
                                     }
                                 }
@@ -313,7 +320,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                     std::array<double, DriverPhaseCount> phaseMs{};
                     auto phaseLap = lap;
                     DispatchPhaseTiming phaseTiming{profile, lap, phaseMs, phaseLap};
-                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking);
+                    insertDispatch(found->second.address, found->second.key, found->second.noDispatchCache, profile, found->second.registeredShader, found->second.forgetAtCapture, memory, found->second.shaderMemory, found->second.captured, found->second.capture, found->second.compiledResult, found->second.missedEntry, found->second.missedDiffering, found->second.attachVariant, phaseTiming, found->second.linking, found->second.identity, found->second.userData);
                 }
                 bool bounded = false;
                 const auto itemWrites = DispatchWriteRanges(*found->second.compiledResult, bounded);

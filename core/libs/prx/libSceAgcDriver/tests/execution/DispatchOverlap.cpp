@@ -12,6 +12,7 @@
 #endif
 #include <windows.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -115,6 +116,10 @@ std::uint64_t Overlapped() {
     return AgcDriver::Graphics::Recorder::OverlapCounts().overlapped;
 }
 
+std::uint64_t HostlessTrails() {
+    return AgcDriver::Graphics::Recorder::OverlapCounts().hostlessTrails;
+}
+
 std::uint64_t RunBuilds(bool ordered) {
     Clear();
     auto words = Header();
@@ -203,13 +208,16 @@ int main(int argc, char** argv) {
             const auto probe = OpenVulkanTestDevice();
             if (!probe) return VulkanTestSkipped;
         }
-        const bool off = argc > 1 && std::string(argv[1]) == "--off";
+        const std::vector<std::string> arguments(argv + 1, argv + argc);
+        const bool off = std::find(arguments.begin(), arguments.end(), "--off") != arguments.end();
+        const bool hostAtSubmit = std::find(arguments.begin(), arguments.end(), "--host-at-submit") != arguments.end();
         for (const auto* code : StoreCodes) Register(code, sizeof(StoreOne));
         Register(CopyCode.data(), sizeof(CopyCode));
         for (auto& target : Targets) target = NewBlock();
         Spare = NewBlock();
         Copied = NewBlock();
 
+        const auto hostlessBefore = HostlessTrails();
         for (int round = 0; round < 3; ++round) {
             const auto joined = RunBuilds(false);
             const std::uint64_t expected = off ? 0 : Builds - 1;
@@ -227,6 +235,8 @@ int main(int argc, char** argv) {
             const std::uint64_t disjointExpected = off ? 0 : 1;
             check(disjoint == disjointExpected, "a dispatch reading memory the previous unordered one does not write, round " + std::to_string(round + 1) + ": " + std::to_string(disjoint) + " joined a run, expected " + std::to_string(disjointExpected));
         }
+        const auto hostless = HostlessTrails() - hostlessBefore;
+        check(hostAtSubmit == (hostless != 0), hostAtSubmit ? std::string("APS5_DISPATCH_HOST_READ_AT_SUBMIT=1 recorded no dispatch trailing barrier without the host stage") : std::to_string(hostless) + " dispatch trailing barriers left out the host stage without APS5_DISPATCH_HOST_READ_AT_SUBMIT");
         std::printf("dispatch overlap: %s\n", off ? "no unordered dispatch joined a run with APS5_NO_DISPATCH_OVERLAP" : "unordered dispatches of distinct builds ran in one run, results kept");
 
         LibcRunShutdown_nid_postfix();

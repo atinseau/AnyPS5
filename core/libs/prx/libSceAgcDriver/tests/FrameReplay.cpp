@@ -62,6 +62,8 @@ namespace {
 using AgcDriver::FrameCallKind;
 using AgcDriver::FrameCaptureReader;
 using AgcDriver::FrameMemoryKind;
+using AgcDriver::FrameRangeAccess;
+using AgcDriver::FrameRangeKind;
 
 constexpr std::uint32_t Handle = 7;
 constexpr std::uint8_t GraphicsMemory = 0x0a;
@@ -307,6 +309,14 @@ void testSubpageRanges(const std::filesystem::path& tool) {
     constexpr std::size_t First = 0x20;
     constexpr std::size_t Shared = 0x40;
     constexpr std::size_t Second = 0x1010;
+    std::uintptr_t mapperBase = 0;
+    std::size_t mapperBytes = 0;
+    int mapperError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&mapperBase, &mapperBytes, &mapperError);
+    check(mapperError == 0 && mapperBytes >= LooseBytes, "the guest mapper window is unavailable");
+    auto* const mapperTarget = reinterpret_cast<std::byte*>(mapperBase);
+    GuestArena::GuestArenaMarkUsed_nid_postfix(mapperTarget, LooseBytes);
+    GuestArena::GuestArenaCommit_nid_postfix(mapperTarget, LooseBytes, 0x04, LooseBytes);
     auto* const loose = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(LooseBytes, 65536));
     check(loose != nullptr, "cannot allocate the guest block of the sub-page ranges");
     GuestArena::GuestArenaCommit_nid_postfix(loose, LooseBytes, 0x04, LooseBytes);
@@ -321,6 +331,7 @@ void testSubpageRanges(const std::filesystem::path& tool) {
         mutation.Add(loose + First, 1, true, true, false);
         mutation.Add(loose + Shared, 0x10, true, true, false);
         mutation.Add(loose + Second, 0x30, true, true, false);
+        mutation.Add(mapperTarget, LooseBytes, false, false, true, true);
     }
     const auto bytes = pattern(29);
     auto output = std::make_shared<Output>();
@@ -329,10 +340,10 @@ void testSubpageRanges(const std::filesystem::path& tool) {
     std::memcpy(layout.source, bytes.data(), bytes.size());
     copyFrame(layout.firstCommands, layout, layout.firstTarget);
     flip();
-    copyFrame(layout.secondCommands, layout, layout.secondTarget);
+    copyFrame(layout.secondCommands, layout, mapperTarget);
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(equal(layout.firstTarget, bytes) && equal(layout.secondTarget, bytes), "the driver did not run the copies while capturing");
+    check(equal(layout.firstTarget, bytes) && equal(mapperTarget, bytes), "the driver did not run the copies while capturing");
 
     const FrameCaptureReader reader(capture);
     check(!reader.Truncated(), "the capture is truncated");
@@ -342,12 +353,16 @@ void testSubpageRanges(const std::filesystem::path& tool) {
         });
     };
     check(recorded(loose + First, 1) && recorded(loose + Shared, 0x10) && recorded(loose + Second, 0x30), "the sub-page registrations are not ranges of the capture");
+    check(std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
+        return chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host &&
+               chunk.address == mapperBase && chunk.bytes == LooseBytes && chunk.access == (FrameRangeAccess::Gpu | FrameRangeAccess::GpuWritable);
+    }), "the mapper window target was not recorded as writable only by the GPU");
     const auto targetDump = capture / "subpage target.bin";
     const auto firstDump = capture / "subpage first.bin";
     const auto secondDump = capture / "subpage second.bin";
     const auto sharedDump = capture / "subpage shared.bin";
     const auto result = capture / "subpage output.json";
-    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --dump " + std::to_string(at(layout.secondTarget)) + ":" + std::to_string(DataBytes) + ":\"" + targetDump.string() +
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --dump " + std::to_string(mapperBase) + ":" + std::to_string(DataBytes) + ":\"" + targetDump.string() +
                    "\" --dump " + std::to_string(at(loose + First)) + ":1:\"" + firstDump.string() + "\" --dump " + std::to_string(at(loose + Shared)) + ":16:\"" + sharedDump.string() + "\" --dump " + std::to_string(at(loose + Second)) + ":48:\"" + secondDump.string() + "\" > \"" + result.string() +
                    "\" 2> \"" + result.string() + ".log\"";
 #ifdef _WIN32
@@ -1550,9 +1565,9 @@ void testGpuOnlyRange(const std::filesystem::path& tool) {
     const FrameCaptureReader reader(capture);
     const bool recorded = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const auto& chunk) {
         return chunk.kind == FrameMemoryKind::Range && chunk.address <= at(gpuOnly.base) && at(gpuOnly.base) + BlockBytes <= chunk.address + chunk.bytes &&
-               (chunk.access & AgcDriver::FrameRangeAccess::Gpu) != 0 && (chunk.access & AgcDriver::FrameRangeAccess::Readable) == 0;
+               chunk.access == (FrameRangeAccess::Gpu | FrameRangeAccess::GpuReadOnly);
     });
-    check(recorded, "the capture left out the GPU-only range or recorded it as readable by the CPU");
+    check(recorded, "the capture lost the GPU-only range or its access flags");
     std::memset(layout.firstTarget, 0, DataBytes);
     const auto dumped = replayed(tool, capture, layout.firstTarget, DataBytes);
     check(dumped == expected, "the replay did not copy the GPU-only range's bytes");

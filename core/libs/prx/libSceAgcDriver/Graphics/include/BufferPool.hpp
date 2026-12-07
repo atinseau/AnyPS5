@@ -76,6 +76,7 @@ public:
     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
     void Put(const BufferAllocation& allocation) noexcept;
     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
+    VkDeviceSize ReleaseIdle(std::uint64_t present, std::chrono::steady_clock::time_point now) noexcept;
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
     SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable);
@@ -125,6 +126,8 @@ private:
         BufferAllocation allocation;
         std::uint64_t lastUse;
         std::list<Slot*>::iterator order;
+        std::uint64_t present = 0;
+        std::chrono::steady_clock::time_point released{};
     };
     struct SlotKey {
         std::size_t bytes;
@@ -199,6 +202,9 @@ private:
     std::uint64_t idleClock = 0;
     std::uint64_t reclaimBefore = 0;
     std::uint64_t scannedIdleClock = 0;
+    std::atomic<std::uint64_t> idleScanPresent{0};
+    std::uint64_t idleReleases = 0;
+    VkDeviceSize idleReleasedBytes = 0;
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
@@ -215,6 +221,8 @@ private:
     static constexpr unsigned deviceClassBits = 3;
     static constexpr std::size_t defaultSlots = 4096;
     static constexpr std::size_t exactSizeScan = 64;
+    static constexpr std::uint64_t idlePresents = 2;
+    static constexpr std::chrono::seconds idleTime{10};
 };
 
 std::shared_ptr<BufferPool> GetBufferPool(const Context& context);

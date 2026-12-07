@@ -122,6 +122,7 @@ public:
         std::uint64_t budgetBytes = 0;
         std::function<std::uint64_t()> budgetSource;
         std::uint64_t idleSubmits = 64u;
+        std::uint64_t keepPresents = 64u;
         std::size_t maxIdleTables = 4096u;
         bool lateBinding = false;
         bool sweepWatched = false;
@@ -203,6 +204,11 @@ public:
         std::uint64_t maxServeNanoseconds = 0;
         std::uint64_t unwaitedPresents = 0;
         std::uint64_t lateLines = 0;
+        std::uint64_t keptRecent = 0;
+        std::uint64_t evictedMissed = 0;
+        std::uint64_t evictedMissedNext = 0;
+        std::uint64_t repaired = 0;
+        std::uint64_t repairBatches = 0;
     };
 
     TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options);
@@ -281,6 +287,7 @@ private:
         Binding binding = Binding::Old;
         bool swept = false;
         bool dirty = false;
+        std::uint64_t createdFrame = 0;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -313,13 +320,14 @@ private:
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    void noteMisses(std::span<const DeviceImageMiss> misses);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
@@ -348,6 +356,8 @@ private:
     std::deque<std::uint64_t> queue;
     std::vector<BindlessPrepared> missPending;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
+    std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> evictedFrames;
+    std::unordered_map<DeviceImageKeys::Key, std::uint64_t, KeyHash> missBatches;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;

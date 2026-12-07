@@ -792,6 +792,7 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
             recorder.Sync();
             writers.clear();
             DrawCopiedWriters()->clear();
+            PublishCopiedWriters(*DrawCopiedWriters());
             if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
             if (layout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, layout, nullptr);
             if (module) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
@@ -1157,6 +1158,78 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
     }
     std::cout << "Copied producers precede fresh and reused direct consumers\n";
+}
+
+bool copiedImportTailTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    if (context.hostImportAlignment == 0 || !context.bufferDeviceAddress || !AgcDriver::GuestMemory::WriteWatched()) return false;
+    recorder.Sync();
+    const auto unit = static_cast<std::size_t>(std::max<VkDeviceSize>(65536, context.hostImportAlignment));
+    const auto size = 5 * unit;
+    auto* block = static_cast<std::byte*>(AllocateWatched(size, unit));
+    Require(block != nullptr, "cannot allocate the two adjacent buffer registrations");
+    struct Release {
+        const Context& context;
+        Recorder& recorder;
+        std::byte* block;
+        std::size_t unit;
+        ~Release() {
+            recorder.Sync();
+            GuestAllocations::Mutation().Remove(block);
+            GuestAllocations::Mutation().Remove(block + unit);
+            ClearHostImports(context.device);
+            recorder.Sync();
+            SetHostImportWindow(0);
+            SetHostImportMaxBytes(0);
+            ReleaseWatched(block, 5 * unit);
+        }
+    } release{context, recorder, block, unit};
+    std::memset(block, 0x31, unit);
+    std::memset(block + unit, 0x73, size - unit);
+    std::array<std::byte, 32> expectedCrossing{};
+    std::memcpy(expectedCrossing.data(), block + unit - 16, expectedCrossing.size());
+    GuestAllocations::Mutation().Add(block, unit, true, false, true, true);
+    GuestAllocations::Mutation().Add(block + unit, size - unit, true, false, true, true);
+    SetHostImportWindow(unit / 2);
+    SetHostImportMaxBytes(size - unit);
+    const auto base = reinterpret_cast<std::uint64_t>(block);
+    const auto boundary = base + unit;
+    const auto tailWord = base + size - 4;
+    Require(HostImportFor(context, base, 16) != nullptr, "first buffer registration is not imported");
+    const auto* high = HostImportFor(context, boundary, 16);
+    Require(high != nullptr && high->bytes == size - unit, "second buffer registration is not imported in full");
+    const auto highBuffer = high->buffer;
+    const auto highAddress = high->address;
+    constexpr auto page = ShaderRecompiler::BdaAbi::StorePageBytes;
+    GuestBufferMemory memory(context);
+    memory.AcquireRegistered();
+    memory.AddSnapshot({boundary + 2 * page - 4, std::span(block + unit + 2 * page - 4, 8)});
+    memory.AddWritable(boundary - 16, 32);
+    memory.AddReadable(boundary + page - 4, 8);
+    memory.AddWritable(tailWord, 4);
+    memory.Upload(true);
+    std::uint32_t crossAdjustment = 0, tailAdjustment = 0;
+    const auto crossing = memory.Descriptor(boundary - 16, 32, crossAdjustment);
+    const auto tail = memory.Descriptor(tailWord, 4, tailAdjustment);
+    const auto copied = memory.CopiedBytes();
+    const auto ranges = memory.AddressRanges();
+    const auto suffix = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= tailWord && tailWord < range.end; });
+    Buffer readback(context, 32, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto commands = recorder.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    CopyBuffer(context, commands, crossing.buffer, crossing.offset + crossAdjustment, readback.Handle(), 0, 32);
+    if (tail.buffer == highBuffer) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, tail.buffer, tail.offset + tailAdjustment, 4, 0x1234abcd);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Sync();
+    memory.WriteBack();
+    Require(std::equal(expectedCrossing.begin(), expectedCrossing.end(), readback.Bytes().begin()), "the GPU read different bytes across the import boundary");
+    std::uint32_t word = 0;
+    std::memcpy(&word, block + size - 4, sizeof(word));
+    Require(copied == unit + 3 * page, "the copied span did not end after the last crossing buffer view and snapshot");
+    Require(tail.buffer == highBuffer && suffix != ranges.end() && suffix->deviceAddress + tailWord - suffix->begin == highAddress + tailWord - boundary, "the tail descriptor and BDA entry do not use the same retained import");
+    Require((suffix->permissions & ShaderRecompiler::BdaAbi::Write) != 0, "the retained writable import lost its BDA write permission");
+    Require(word == 0x1234abcd, "the GPU write through the tail import did not reach guest memory");
+    return true;
 }
 
 void copiedWriteBackTests(const Device& device, Recorder& recorder) {
@@ -1583,6 +1656,116 @@ void pendingWriteSnapshotTests(const Device& device, Recorder& recorder) {
     }
     Require(Recorder::PendingWriteSnapshot()->empty(), "snapshot ownership tests left pending writes");
     std::cout << "Pending write snapshot differential, lifetime, completion and ownership tests passed\n";
+}
+
+void pendingWriteSourcesTests(Recorder& recorder) {
+    recorder.Sync();
+    constexpr std::uint64_t Base = 0x7f0000000000ull;
+    constexpr std::uint64_t Large = Recorder::LargeNoteBytes + 0x10000;
+    const std::array reach{std::pair<std::uint64_t, std::uint64_t>{Base, Base + Large}};
+    recorder.NotePendingReach(reach);
+    const auto first = recorder.OpenSerial();
+    const auto reachOnly = recorder.DescribePendingWriteSources(Base + 0x1000, 4);
+    Require(reachOnly.newestWithoutReach == 0 && reachOnly.newestWithoutLarge == 0, "a read under an address-store reach alone found another note");
+    recorder.NotePendingWrite(Base + 0x2000, 16);
+    const auto small = recorder.DescribePendingWriteSources(Base + 0x2000, 4);
+    Require(small.newestWithoutReach == first && small.newestWithoutLarge == first, "a small write beside the reach in the open batch was not found");
+    Require(recorder.DescribePendingWriteSources(Base + 0x1000, 4).newestWithoutReach == 0, "a small write next to the read was taken for one under it");
+    recorder.Submit();
+    recorder.NotePendingWrite(Base, Large);
+    const auto second = recorder.OpenSerial();
+    Require(second == first + 1, "the second batch does not follow the first");
+    const auto large = recorder.DescribePendingWriteSources(Base + 0x1000, 4);
+    Require(large.newestWithoutReach == second && large.newestWithoutLarge == 0, "a large write was not told apart from a small one");
+    const auto both = recorder.DescribePendingWriteSources(Base + 0x2000, 4);
+    Require(both.newestWithoutReach == second && both.newestWithoutLarge == first, "the small write of the batch in flight was not found under the newer large one");
+    recorder.Sync();
+    const auto done = recorder.DescribePendingWriteSources(Base + 0x2000, 4);
+    Require(done.newestWithoutReach == 0 && done.newestWithoutLarge == 0, "finished batches still describe their notes");
+    std::cout << "Pending write source tests passed\n";
+}
+
+void pendingReachSourcesTests(Recorder& recorder) {
+    recorder.Sync();
+    constexpr std::uint64_t Base = 0x7f0000000000ull;
+    const std::array reach{std::pair<std::uint64_t, std::uint64_t>{Base, Base + 0x100000}};
+    const std::array apart{std::pair<std::uint64_t, std::uint64_t>{Base + 0x200000, Base + 0x300000}};
+    const auto first = recorder.NotePendingReach(reach, {0x1000, 7, 0x77, 64});
+    Require(first != 0, "a reach noted under APS5_PROFILE_DRAW was given no dispatch");
+    const auto alone = recorder.DescribePendingWriteSources(Base + 0x1000, 4);
+    Require(alone.newestReach.dispatch == first && alone.newestReach.source.program == 0x1000 && alone.newestReach.source.variant == 7 && alone.newestReach.source.module == 0x77 && alone.newestReach.source.threads == 64 && alone.newestReach.serial == recorder.OpenSerial(), "the reach noter of the open batch was not described");
+    Require(alone.reachNoters == 1 && alone.reachOneProgram && alone.newestWithoutReach == 0, "a single reach noter was not counted alone");
+    recorder.Submit();
+    const auto second = recorder.NotePendingReach(reach, {0x2000, 9, 0x99, 0});
+    const auto third = recorder.NotePendingReach(apart, {0x3000, 1, 0x11, 0});
+    Require(second > first && third > second, "reach dispatches are not numbered in note order");
+    const auto both = recorder.DescribePendingWriteSources(Base + 0x1000, 4);
+    Require(both.newestReach.dispatch == second && both.newestReach.source.program == 0x2000 && both.reachNoters == 2 && !both.reachOneProgram && both.newestWithoutReach == 0, "the newest of two reach noters over the access was not the one described");
+    const auto other = recorder.DescribePendingWriteSources(Base + 0x200000, 4);
+    Require(other.newestReach.dispatch == third && other.reachNoters == 1 && other.reachOneProgram, "a reach apart from the access was counted over it");
+    Require(recorder.NotePendingReach(std::span<const std::pair<std::uint64_t, std::uint64_t>>{}, {0x4000, 2, 0x22, 0}) == 0, "an empty reach was given a dispatch");
+    recorder.NotePendingWrite(Base + 0x2000, 16);
+    const auto mixed = recorder.DescribePendingWriteSources(Base + 0x2000, 4);
+    Require(mixed.newestWithoutReach == recorder.OpenSerial() && mixed.newestReach.dispatch == second, "a plain write beside the reach hid its noter");
+    const std::array stored{std::pair<std::uint64_t, std::uint64_t>{Base, Base + 0x1000}};
+    Recorder::NoteReachWritten(second, stored);
+    recorder.Sync();
+    const auto done = recorder.DescribePendingWriteSources(Base + 0x1000, 4);
+    Require(done.newestReach.dispatch == 0 && done.reachNoters == 0, "finished batches still describe their reach noters");
+    std::cout << "Pending reach source tests passed\n";
+}
+
+void crossQueueReachTests(Recorder& recorder) {
+    using AgcDriver::GuestMemory::ReadSite;
+    recorder.Sync();
+    constexpr std::uint64_t Base = 0x7f0000000000ull;
+    constexpr std::uint32_t Writer = 0x20;
+    constexpr std::uint32_t Reader = 0;
+    const std::array reach{std::pair<std::uint64_t, std::uint64_t>{Base, Base + 0x100000}};
+    const bool started = RuntimeSwitches::Set(RuntimeSwitch::CrossQueueReach);
+    const auto previous = AgcDriver::GuestMemory::CurrentPacket();
+    const auto noteReach = [&](std::uint32_t opcode, std::uint32_t queue) {
+        AgcDriver::GuestMemory::SetCurrentPacket(opcode, queue);
+        recorder.NotePendingReach(reach, {0x1000, 7, 0x77, 0});
+    };
+    const auto readLeavesPending = [&](std::uint32_t opcode, std::uint32_t queue, ReadSite site) {
+        AgcDriver::GuestMemory::SetCurrentPacket(opcode, queue);
+        const AgcDriver::GuestMemory::ReadSiteScope scope(site);
+        AgcDriver::GuestMemory::FlushGpuWrites(Base + 0x1000, 4);
+        return !recorder.Idle();
+    };
+    const auto waitSkips = [] { return Recorder::UnorderedReachSkips(static_cast<std::size_t>(ReadSite::Wait)); };
+    RuntimeSwitches::Assign(RuntimeSwitch::CrossQueueReach, true);
+    Recorder::NoteQueueOrdered(Reader);
+    noteReach(0x16, Writer);
+    Require(!recorder.OrderedWriteOverlaps(Base + 0x1000, 4, {Reader, 0}) && recorder.OrderedWriteOverlaps(Base + 0x1000, 4, {Writer, 0}) && recorder.OrderedWriteOverlaps(Base + 0x1000, 4, {Reader, std::numeric_limits<std::uint64_t>::max()}), "the reach of another queue was not told apart by its queue and the reader's ordering point");
+    Require(!recorder.OrderedWriteOverlaps(Base + 0x200000, 4, {Writer, 0}), "a read outside the reach found a write over it");
+    const auto skipped = waitSkips();
+    Require(readLeavesPending(0x3c, Reader, ReadSite::Wait) && waitSkips() == skipped + 1, "a wait read of another queue waited for a reach recorded after the reader's ordering point");
+    Require(!readLeavesPending(0x15, Writer, ReadSite::Capture), "a capture of the writing queue did not wait for its own reach");
+    noteReach(0x16, Writer);
+    Recorder::NoteQueueOrdered(Reader);
+    Require(!readLeavesPending(0x3c, Reader, ReadSite::Wait), "a read ordered after the reach by a crossed wait did not wait for it");
+    Recorder::NoteQueueOrdered(Reader);
+    noteReach(0x16, Writer);
+    recorder.NotePendingWrite(Base + 0x1000, 16);
+    Require(!readLeavesPending(0x3c, Reader, ReadSite::Wait), "a plain write of another queue was passed like a reach");
+    Recorder::NoteQueueOrdered(Reader);
+    noteReach(0x16, Writer);
+    Require(!readLeavesPending(0x15, Reader, ReadSite::TextureRead), "a texture read passed the reach of another queue");
+    noteReach(0x16, Writer);
+    Require(!readLeavesPending(AgcDriver::GuestMemory::NoPacket, 0xffffffffu, ReadSite::Capture), "a read made outside any packet passed the reach of a queue");
+    Recorder::NoteQueueOrdered(Reader);
+    noteReach(AgcDriver::GuestMemory::NoPacket, 0xffffffffu);
+    Require(!readLeavesPending(0x3c, Reader, ReadSite::Wait), "a reach noted outside any packet was passed");
+    RuntimeSwitches::Assign(RuntimeSwitch::CrossQueueReach, false);
+    Recorder::NoteQueueOrdered(Reader);
+    noteReach(0x16, Writer);
+    Require(!readLeavesPending(0x3c, Reader, ReadSite::Wait) && waitSkips() == skipped + 1, "with APS5_CROSS_QUEUE_REACH unset a read passed the reach of another queue");
+    RuntimeSwitches::Assign(RuntimeSwitch::CrossQueueReach, started);
+    AgcDriver::GuestMemory::SetCurrentPacket(previous.opcode, previous.queue);
+    recorder.Sync();
+    std::cout << "Cross-queue reach tests passed\n";
 }
 
 void pendingWriteSnapshotBenchmark(Recorder& recorder) {
@@ -5431,6 +5614,8 @@ bool wholeCopyBackTraceCapTests(const Device& device, Recorder& recorder) {
 
 bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
+    const auto* shadowCap = std::getenv("APS5_WRITTEN_SHADOW_MAX_KIB");
+    const bool capAtEightMiB = shadowCap != nullptr && std::string_view(shadowCap) == "8192";
     if (context.hostImportAlignment == 0) {
         std::cout << "host imports unavailable: read and written staging not tested\n";
         return false;
@@ -5465,7 +5650,8 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         return direct;
     };
     Require(!boundInPlace(address + 4096, 1u << 20u, false), "a written 1 MiB element was not staged");
-    Require(boundInPlace(address + 4096, 4u << 20u, false) != context.discreteGpu, context.discreteGpu ? "a written-only 4 MiB element was bound in place on a discrete GPU" : "a written-only 4 MiB element was staged past the written window");
+    const bool withinWrittenWindow = context.discreteGpu || capAtEightMiB;
+    Require(boundInPlace(address + 4096, 4u << 20u, false) != withinWrittenWindow, withinWrittenWindow ? "a written-only 4 MiB element within the written window was bound in place" : "a written-only 4 MiB element was staged past the written window");
     Require(boundInPlace(address + 4096, 12u << 20u, false), "a written-only 12 MiB element was staged past the discrete written window");
     Require(!boundInPlace(address + 4096, 4u << 20u, true), "a read and written 4 MiB element was bound in place");
     const auto buildInPlace = [&](std::uint64_t dispatchThreads, bool read, std::uint32_t stride, std::uint32_t extent, std::uint32_t elementBytes = 12u << 20u) {
@@ -5535,17 +5721,22 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
     Require(readOnlyBytes(0) >= (12u << 20u), "a read-only 12 MiB element without a read bound was not bound whole");
     Require(boundReads ? readOnlyBytes(66) == 68u : readOnlyBytes(66) >= (12u << 20u), boundReads ? "a read-only 12 MiB element the shader reads 66 bytes of was not bound for 68 bytes" : "a read-only element was not bound whole with the read bound turned off");
     Require(readOnlyBytes(16u << 20u) >= (12u << 20u), "a read bound past the end of a read-only element changed what is bound");
-    Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
+    if (capAtEightMiB) {
+        Require(boundInPlace(address + 4096, 12u << 20u, true), "the explicit 8 MiB cap was ignored by a read and written 12 MiB element");
+        Require(!boundInPlace(address + 4096, 8u << 20u, true), "an element exactly at the explicit cap was bound in place");
+    }
+    const bool withinLargeSweptWindow = context.discreteGpu && !capAtEightMiB;
+    Require(buildInPlace((12u << 20u) / 16u, true, 16, 0) == capAtEightMiB, "a dispatch sweeping a read and written 12 MiB element used the wrong staging window");
     Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
     Require(buildInPlace(0, true, 16, 0), "a dispatch of unknown size staged a read and written 12 MiB element");
-    Require(buildInPlace((12u << 20u) / 32u, false, 32, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 32-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 32-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace((12u << 20u) / 16u, false, 16, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 16-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 16-byte records staged it on an integrated GPU");
-    Require(buildInPlace((12u << 20u) / 12u, false, 12, 0) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 12 MiB element of 12-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 12 MiB element of 12-byte records staged it on an integrated GPU");
+    for (const auto stride : {32u, 16u, 12u}) {
+        Require(buildInPlace((12u << 20u) / stride, false, stride, 0) != withinLargeSweptWindow, "a written-only 12 MiB element of " + std::to_string(stride) + "-byte records used the wrong staging window");
+    }
     Require(buildInPlace(1024, false, 32, 0), "a dispatch touching 32 KiB of a written-only 12 MiB element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, false, 0, 32), "a dispatch writing a written-only 12 MiB raw element staged it");
-    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records bound it in place on a discrete GPU" : "a dispatch sweeping a written-only 31.25 MiB element of 160-byte records staged it on a GPU without separate VRAM");
-    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != context.discreteGpu, context.discreteGpu ? "a dispatch sweeping a read and written 31.25 MiB element bound it in place on a discrete GPU" : "a dispatch sweeping a read and written 31.25 MiB element staged it past the 16 MiB cap on a GPU without separate VRAM");
-    Require(!buildInPlace((12u << 20u) / 32u, true, 0, 32), "a dispatch sweeping a read and written 12 MiB raw element bound it in place");
+    Require(buildInPlace(204800, false, 160, 0, 204800u * 160u) != withinLargeSweptWindow, "a written-only 31.25 MiB element used the wrong staging window");
+    Require(buildInPlace(204800, true, 160, 0, 204800u * 160u) != withinLargeSweptWindow, "a read and written 31.25 MiB element used the wrong staging window");
+    Require(buildInPlace((12u << 20u) / 32u, true, 0, 32) == capAtEightMiB, "a dispatch sweeping a read and written 12 MiB raw element used the wrong staging window");
     Require(buildInPlace(1024, true, 0, 32), "a dispatch touching 32 KiB of a read and written 12 MiB raw element staged all of it");
     Require(buildInPlace((12u << 20u) / 32u, true, 0, 0), "a raw element without an access extent was staged");
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a staged copy-back changed the guest bytes");
@@ -20989,6 +21180,7 @@ int main(int argc, char** argv) {
             copiedDirectOrderingTests(device, recorder);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--copied-import-tail") return copiedImportTailTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--copied-write-back-only") {
             copiedWriteBackTests(device, recorder);
             return 0;
@@ -21000,6 +21192,18 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pending-write-snapshot-only") {
             pendingWriteSnapshotTests(device, recorder);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pending-write-sources-only") {
+            pendingWriteSourcesTests(recorder);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pending-reach-sources-only") {
+            pendingReachSourcesTests(recorder);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--cross-queue-reach-only") {
+            crossQueueReachTests(recorder);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--benchmark-pending-write-snapshot") {

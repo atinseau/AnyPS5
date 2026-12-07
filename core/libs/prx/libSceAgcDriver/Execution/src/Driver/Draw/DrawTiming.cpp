@@ -25,6 +25,12 @@ std::string phaseText(const std::array<double, DrawDriverPhaseCount>& ms, std::u
 
 }
 
+void AddGpuModeDraw(const GpuModeEvidence& evidence, const std::array<double, DrawDriverPhaseCount>& ms) {
+    double driverMs = 0;
+    for (const auto phase : ms) driverMs += phase;
+    AddGpuModePacket(GpuModeDraw, evidence, ms[DrawRowCapture] + ms[DrawRowCaptureHookWaits] + ms[DrawRowRecompile] + ms[DrawRowKeyLookupValidate] + ms[DrawRowValidateWait], driverMs);
+}
+
 DrawPhaseCounts CountedDrawPhases() {
     return {countedPackets.load(std::memory_order_relaxed), countedDrawn.load(std::memory_order_relaxed), countedHanded.load(std::memory_order_relaxed), countedHandedDrawn.load(std::memory_order_relaxed)};
 }

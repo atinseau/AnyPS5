@@ -38,6 +38,15 @@ void SrtWalker::EvaluateUniformValues(const IrResourcePlan& program, std::span<I
     }
     auto clean = runtime;
     clean.readMemory = runtime.readSpecializationMemory != nullptr ? runtime.readSpecializationMemory : +[](void*, std::uint64_t, std::uint32_t*) { return false; };
+    if (!program.compact.values.empty() && values.data() == program.uniformFill.values.data() && values.size() <= program.compact.uniformFillValues.size()) {
+        Detail::CompactEvaluator evaluator(program, clean);
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (!evaluator.Evaluate(Detail::CompactNode(program, program.compact.uniformFillValues[i]), results[i])) {
+                throw std::runtime_error("SrtWalker::EvaluateUniformValues failed to evaluate a uniform value");
+            }
+        }
+        return;
+    }
     Detail::Evaluator evaluator(program, clean);
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (!evaluator.Evaluate(Detail::IrNode(values[i]), results[i])) {
@@ -46,16 +55,16 @@ void SrtWalker::EvaluateUniformValues(const IrResourcePlan& program, std::span<I
     }
 }
 
-void SrtWalker::EvaluateDescriptorSource(const IrResourcePlan& program, std::uint32_t source, const SrtRuntime& runtime, DescriptorValue& result) const {
+void SrtWalker::EvaluateDescriptorSource(const IrResourcePlan& program, std::uint32_t source, const SrtRuntime& runtime, DescriptorValue& result, std::uint32_t* nullRootReads) const {
     std::vector<DescriptorValue> results;
-    EvaluateDescriptorSources(program, std::span {&source, 1}, runtime, results);
+    EvaluateDescriptorSources(program, std::span {&source, 1}, runtime, results, nullRootReads);
     result = results.front();
 }
 
-void SrtWalker::EvaluateDescriptorSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results) const {
+void SrtWalker::EvaluateDescriptorSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::uint32_t* nullRootReads) const {
     std::vector<std::uint32_t> ignored;
     std::vector<std::uint8_t> active;
-    if (!Detail::EvaluateRuntimeSourcesImpl(program, sources, runtime, results, ignored, false, {}, active)) {
+    if (!Detail::EvaluateRuntimeSourcesImpl(program, sources, runtime, results, ignored, false, {}, active, nullptr, nullRootReads)) {
         throw std::runtime_error("SrtWalker::EvaluateDescriptorSources failed to evaluate descriptor sources: " + Detail::RuntimeSourceFailureReason());
     }
 }

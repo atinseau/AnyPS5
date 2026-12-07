@@ -812,7 +812,16 @@ bool demandBudget() {
 std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, std::optional<std::chrono::steady_clock::time_point>* calculatedAt = nullptr) {
     if (calculatedAt != nullptr) calculatedAt->reset();
     const auto forced = forcedCacheBudget();
-    if (forced != 0) return forced;
+    if (forced != 0) {
+        if (MemoryAccounting::Enabled() && context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+            properties.pNext = &reported;
+            context.memoryProperties2(context.physical, &properties);
+            MemoryAccounting::Report(context, reported, StorageTextureBudgetSnapshot{});
+        }
+        return forced;
+    }
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.memory);
     static struct {
         AgcDriver::Mutex mutex;
@@ -2481,9 +2490,88 @@ bool UsesAddressTables(const CompiledShader& compute) {
     return std::any_of(compute.program->bindings.begin(), compute.program->bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; });
 }
 
+bool SplitBufferCommit() {
+    static const bool enabled = std::getenv("APS5_SPLIT_BUFFER_COMMIT") != nullptr;
+    return enabled || RuntimeSwitches::Set(RuntimeSwitch::ShortGpuLock);
 }
 
-ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
+std::uint64_t SplitVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* value = std::getenv("APS5_VERIFY_SPLIT_BUFFER_COMMIT");
+        return value != nullptr ? static_cast<std::uint64_t>(std::strtoull(value, nullptr, 10)) : 0ull;
+    }();
+    return every;
+}
+
+struct SplitCounters {
+    std::atomic<std::uint64_t> commits{0};
+    std::array<std::atomic<std::uint64_t>, SplitFallbackCount> fallbacks{};
+    std::atomic<std::uint64_t> verified{0};
+    std::atomic<std::uint64_t> verifySkipped{0};
+    std::atomic<std::uint64_t> savedUs{0};
+    std::atomic<std::uint64_t> commitUs{0};
+    std::atomic<std::uint64_t> wastedUs{0};
+    std::atomic<std::uint64_t> seen{0};
+    std::atomic<std::int64_t> reported{0};
+    std::atomic<std::uint64_t> preparedTotal{0};
+    std::atomic<std::uint64_t> committedTotal{0};
+    std::atomic<std::uint64_t> refusedAtCommitTotal{0};
+};
+
+SplitCounters& Splits() {
+    static SplitCounters counters;
+    return counters;
+}
+
+void ReportSplits() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    auto& counters = Splits();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.reported.load(std::memory_order_relaxed);
+    if (last == 0) {
+        counters.reported.compare_exchange_strong(last, nowMs);
+        return;
+    }
+    if (nowMs - last < 10000 || !counters.reported.compare_exchange_strong(last, nowMs)) return;
+    std::string reasons;
+    std::uint64_t fallbacks = 0;
+    for (std::size_t index = 0; index < SplitFallbackCount; ++index) {
+        const auto count = counters.fallbacks[index].exchange(0, std::memory_order_relaxed);
+        if (count == 0) continue;
+        fallbacks += count;
+        char text[96];
+        std::snprintf(text, sizeof(text), "%s%s %llu", reasons.empty() ? "" : ", ", SplitFallbackName(static_cast<SplitFallback>(index)), static_cast<unsigned long long>(count));
+        reasons += text;
+    }
+    const auto commits = counters.commits.exchange(0, std::memory_order_relaxed);
+    const auto saved = counters.savedUs.exchange(0, std::memory_order_relaxed);
+    const auto commitUs = counters.commitUs.exchange(0, std::memory_order_relaxed);
+    const auto wasted = counters.wastedUs.exchange(0, std::memory_order_relaxed);
+    const auto verified = counters.verified.exchange(0, std::memory_order_relaxed);
+    const auto skipped = counters.verifySkipped.exchange(0, std::memory_order_relaxed);
+    AgcDriver::ProfilePrint_nid_no_patch("[split-buffer] (10 s): %llu address-based builds committed after an unlocked stage A (%.1f ms of stage A moved out of the lock, %.1f ms of locked commits), %llu fell back to the locked build (%s; %.1f ms of unlocked work discarded); verified %llu, verify skipped %llu\n", static_cast<unsigned long long>(commits), static_cast<double>(saved) / 1000.0, static_cast<double>(commitUs) / 1000.0, static_cast<unsigned long long>(fallbacks), reasons.empty() ? "none" : reasons.c_str(), static_cast<double>(wasted) / 1000.0, static_cast<unsigned long long>(verified), static_cast<unsigned long long>(skipped));
+}
+
+}
+
+SplitCommitTotals SplitCommitCounts() {
+    const auto& counters = Splits();
+    return {counters.preparedTotal.load(std::memory_order_relaxed), counters.committedTotal.load(std::memory_order_relaxed), counters.refusedAtCommitTotal.load(std::memory_order_relaxed)};
+}
+
+void NoteSplitPrepared() {
+    Splits().preparedTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteSplitFallback(SplitFallback reason, double wastedUs) {
+    auto& counters = Splits();
+    counters.fallbacks[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+    if (wastedUs > 0) counters.wastedUs.fetch_add(static_cast<std::uint64_t>(wastedUs), std::memory_order_relaxed);
+    ReportSplits();
+}
+
+ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear, bool splitCommit) : context(context), guestMemory(context), dispatchThreads(dispatchThreads), htileClear(htileClear), deferredCompute(compute), deferredSnapshots(snapshots) {
     Require(compute.stage == ShaderRecompiler::ShaderStage::Compute, "compute resources require a compute shader");
     builtProgram = compute.programAddress;
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
@@ -2506,6 +2594,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // device-lock work, so their whole build waits for Complete(). Without tables the call only
     // checks the bindings.
     lockedBuild = UsesAddressTables(compute);
+    if (lockedBuild && splitCommit && SplitBufferCommit()) prepareSplit(shaders, snapshots);
     if (lockedBuild) return;
     unlockedPrepare = true;
     prepareAddressBindings(shaders, snapshots);
@@ -2514,13 +2603,86 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
 
 void ShaderResources::Complete() {
     Require(!completed, "shader resources were already completed");
+    Require(splitState == SplitState::None || splitState == SplitState::Committed, "an address-based build prepared without the lock must be committed by CompleteDeferred");
     const std::span<const CompiledShader> shaders(&deferredCompute, 1);
-    if (lockedBuild) {
+    if (lockedBuild && splitState == SplitState::None) {
         prepareAddressBindings(shaders, deferredSnapshots);
         buildPrepare(shaders, nullptr, 0, 0, 0);
     }
     buildComplete();
     forgetDeferredInputs();
+}
+
+std::shared_ptr<ShaderResources> ShaderResources::lockedRebuild() const {
+    Require(deferredCompute.program != nullptr, "the deferred build's inputs were already released");
+    return std::make_shared<ShaderResources>(context, deferredCompute, deferredSnapshots, true, dispatchThreads, htileClear, false);
+}
+
+std::vector<std::uint64_t> ShaderResources::splitSignature() const {
+    auto signature = guestMemory.SplitSignature();
+    signature.push_back(static_cast<std::uint64_t>(allocations.size()));
+    for (const auto& allocation : allocations) {
+        const std::uint64_t flags = (allocation.guest ? 1u : 0u) | (allocation.written ? 2u : 0u) | (allocation.writeOnly ? 4u : 0u) | (static_cast<std::uint64_t>(allocation.role) << 8u);
+        signature.insert(signature.end(), {allocation.address, static_cast<std::uint64_t>(allocation.size), flags});
+    }
+    signature.push_back(static_cast<std::uint64_t>(bindings.size()));
+    for (const auto& binding : bindings) signature.insert(signature.end(), {static_cast<std::uint64_t>(binding.layout.binding), static_cast<std::uint64_t>(binding.layout.descriptorType), static_cast<std::uint64_t>(binding.layout.descriptorCount), static_cast<std::uint64_t>(binding.allocations.size())});
+    signature.push_back(static_cast<std::uint64_t>(layoutKey.size()));
+    for (const auto word : layoutKey) signature.push_back(word);
+    return signature;
+}
+
+void ShaderResources::CompleteDeferred(std::shared_ptr<ShaderResources>& resources) {
+    Require(resources != nullptr, "no deferred shader resources to complete");
+    if (resources->splitState == SplitState::None) {
+        resources->Complete();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::optional<SplitFallback> refused;
+    if (resources->splitState == SplitState::Prepared) {
+        refused = resources->guestMemory.CommitUnordered();
+        if (refused.has_value()) NoteSplitFallback(*refused, resources->splitPrepareUs);
+    }
+    if (resources->splitState == SplitState::Abandoned || refused.has_value()) {
+        Splits().refusedAtCommitTotal.fetch_add(1, std::memory_order_relaxed);
+        std::vector<std::uint32_t> preparedLayoutKey;
+        if (resources->Layout() != VK_NULL_HANDLE) {
+            const auto key = resources->SetLayouts().mainKey;
+            preparedLayoutKey.assign(key.begin(), key.end());
+        }
+        auto rebuilt = resources->lockedRebuild();
+        resources = std::move(rebuilt);
+        resources->Complete();
+        Require(preparedLayoutKey.empty() || std::ranges::equal(resources->SetLayouts().mainKey, preparedLayoutKey), "the set layout the dispatch's pipeline was prepared with differs from its locked rebuild");
+        return;
+    }
+    resources->splitState = SplitState::Committed;
+    const auto commitUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    auto& counters = Splits();
+    const auto every = SplitVerifyEvery();
+    std::shared_ptr<ShaderResources> check;
+    if (every != 0 && counters.seen.fetch_add(1, std::memory_order_relaxed) % every == 0) check = resources->lockedRebuild();
+    resources->Complete();
+    counters.commits.fetch_add(1, std::memory_order_relaxed);
+    counters.committedTotal.fetch_add(1, std::memory_order_relaxed);
+    counters.savedUs.fetch_add(static_cast<std::uint64_t>(resources->splitPrepareUs), std::memory_order_relaxed);
+    counters.commitUs.fetch_add(static_cast<std::uint64_t>(commitUs), std::memory_order_relaxed);
+    if (check != nullptr) {
+        check->Complete();
+        const auto split = resources->splitSignature();
+        const auto locked = check->splitSignature();
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Keep(check);
+        if (split.empty() || locked.empty() || split.front() == 0 || split.front() != locked.front()) {
+            counters.verifySkipped.fetch_add(1, std::memory_order_relaxed);
+        } else if (split != locked) {
+            const auto mismatch = std::mismatch(split.begin(), split.end(), locked.begin(), locked.end());
+            throw std::runtime_error("APS5_VERIFY_SPLIT_BUFFER_COMMIT: the address-based build committed after an unlocked stage A differs from the locked build at signature word " + std::to_string(mismatch.first - split.begin()) + " of " + std::to_string(split.size()) + " (locked " + std::to_string(locked.size()) + ")");
+        } else {
+            counters.verified.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    ReportSplits();
 }
 
 void ShaderResources::forgetDeferredInputs() {
@@ -2580,7 +2742,7 @@ VkDescriptorPool CreateSetPool(const Context& context, std::span<const VkDescrip
 // ends), so no build takes the shared mutex per phase; the totals lag by up to 999 builds per
 // worker.
 constexpr std::size_t BuildPhaseCount = static_cast<std::size_t>(ShaderResources::BuildPhase::Count);
-constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "stage B"};
+constexpr std::array<const char*, BuildPhaseCount> BuildPhaseNames{"bindings", "precollect", "guest memory upload", "descriptors", "stage A", "images", "bda", "image tables", "stage B"};
 
 struct BuildProfile {
     AgcDriver::Mutex mutex;
@@ -2633,12 +2795,24 @@ struct BufferWriteCounters {
     std::atomic<std::uint64_t> elements{0};
     std::atomic<std::uint64_t> readOnly{0};
     std::atomic<std::uint64_t> notesSkipped{0};
+    std::array<std::atomic<std::uint64_t>, 4> writtenBySize{};
+    std::atomic<std::uint64_t> writtenPastRange{0};
+    std::atomic<std::uint64_t> reachNotes{0};
+    std::atomic<std::uint64_t> reachRanges{0};
+    std::atomic<std::uint64_t> reachBytes{0};
     std::atomic<std::int64_t> lastReport{0};
 };
 
 BufferWriteCounters& BufferWrites() {
     static BufferWriteCounters counters;
     return counters;
+}
+
+std::size_t NotedSizeClass(std::uint64_t bytes) {
+    if (bytes <= (std::uint64_t{64} << 10u)) return 0;
+    if (bytes <= (std::uint64_t{16} << 20u)) return 1;
+    if (bytes <= (std::uint64_t{256} << 20u)) return 2;
+    return 3;
 }
 
 struct MovedInPlaceCounters {
@@ -3396,8 +3570,9 @@ void ShaderResources::buildComplete() {
             bda->SetSrtGuards(std::move(srtGuardFaults));
             bda->SetStageShaders(std::move(stageShaders));
         }
-        finishImageTables();
         phase(BuildPhase::Bda);
+        finishImageTables();
+        phase(BuildPhase::ImageTables);
         if (_set != VK_NULL_HANDLE || fragment.set != VK_NULL_HANDLE) {
             // One update call for the whole set: the info arrays are sized up front so every write's
             // pointer into them stays valid until the call.
@@ -6257,6 +6432,8 @@ std::size_t ShaderResources::addGuestBuffer(std::span<const std::uint32_t> words
         auto& counters = BufferWrites();
         counters.elements.fetch_add(1, std::memory_order_relaxed);
         if (!written) counters.readOnly.fetch_add(1, std::memory_order_relaxed);
+        if (written) counters.writtenBySize[NotedSizeClass(size)].fetch_add(1, std::memory_order_relaxed);
+        if (written && descriptor.GetSize() > context.limits.maxStorageBufferRange) counters.writtenPastRange.fetch_add(1, std::memory_order_relaxed);
     }
     allocations.push_back({address, size, true, nullptr, ShaderRecompiler::DescriptorRole::ShaderData, written});
     allocations.back().stride = descriptor.Stride();
@@ -8417,7 +8594,7 @@ void ShaderResources::WatchSynchronousUse() {
     for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch, StoreHistory::Path::GpuWriteNote, StoreHistory::Reach});
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, std::uint32_t token, const ShaderRecompiler::RecompileResult* compiled) {
     std::optional<WriteWatch::OriginScope> watchScope;
     if (WriteWatch::Tracking()) watchScope.emplace(watchUse(recorder.OpenSerial(), program, token, nullptr));
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
@@ -8461,7 +8638,13 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     if (usesBda && !bdaReadOnly) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
-        recorder.NotePendingReach(reachable);
+        reachDispatch = recorder.NotePendingReach(reachable, {program != 0 ? program : watchOrigin(0).program, compiled != nullptr ? compiled->variantId : 0, compiled != nullptr ? compiled->spirv.ContentHash().low : 0, dispatchThreads});
+        if (BuildProfiled()) {
+            auto& counters = BufferWrites();
+            counters.reachNotes.fetch_add(1, std::memory_order_relaxed);
+            counters.reachRanges.fetch_add(reachable.size(), std::memory_order_relaxed);
+            for (const auto& [begin, end] : reachable) counters.reachBytes.fetch_add(end - begin, std::memory_order_relaxed);
+        }
         if (watchScope) {
             const auto origin = WriteWatch::CurrentOrigin();
             for (const auto& [begin, end] : reachable) WriteWatch::Report({"GPU address-store reach", nullptr, origin.kind, origin.program, -1, begin, end, origin.batch, StoreHistory::Path::GpuWriteNote, StoreHistory::Reach});
@@ -8481,7 +8664,10 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, std::uint64_t program, s
     const auto elements = counters.elements.load();
     const auto readOnly = counters.readOnly.load();
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] descriptor elements bound (cumulative): %llu total, %llu written, %llu read-only; %llu pending-write notes skipped\n", static_cast<unsigned long long>(elements), static_cast<unsigned long long>(elements - readOnly), static_cast<unsigned long long>(readOnly), static_cast<unsigned long long>(counters.notesSkipped.load()));
+    const auto bySize = [&](std::size_t index) { return static_cast<unsigned long long>(counters.writtenBySize[index].load()); };
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] written descriptor elements by noted size (cumulative): <=64K %llu, <=16M %llu, <=256M %llu, >256M %llu, %llu of them declared past the storage buffer range limit; address-store reach notes: %llu builds, %llu ranges, %.1f GiB\n", bySize(0), bySize(1), bySize(2), bySize(3), static_cast<unsigned long long>(counters.writtenPastRange.load()), static_cast<unsigned long long>(counters.reachNotes.load()), static_cast<unsigned long long>(counters.reachRanges.load()), static_cast<double>(counters.reachBytes.load()) / 1073741824.0);
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] moved read-only elements under a recorded GPU write (cumulative): %llu read in place on a cached set, %llu refused and rebuilt\n", static_cast<unsigned long long>(MovedInPlace().taken.load()), static_cast<unsigned long long>(MovedInPlace().refused.load()));
+    ReportAddressStoreBounds();
 }
 
 void ShaderResources::CheckFaults() const {
@@ -8729,6 +8915,7 @@ void ShaderResources::WriteBackBuffers() {
             unaligned = std::current_exception();
         }
         auto written = bda->TakeWrittenPages();
+        if (reachDispatch != 0) Recorder::NoteReachWritten(std::exchange(reachDispatch, 0), written);
         if (StoreHistory::Enabled()) {
             const auto origin = WriteWatch::CurrentOrigin();
             for (const auto& [begin, end] : written) StoreHistory::Note(StoreHistory::Path::GpuAddressStores, 0, begin, end, origin.program, origin.batch);
@@ -8769,6 +8956,31 @@ void ShaderResources::RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out
         if (allocation.guest || allocation.buffer == nullptr) continue;
         const auto handle = reinterpret_cast<std::uint64_t>(allocation.buffer->Handle());
         out.push_back({handle, handle + 1, Recorder::RunAccessBuffer | (dataWritten ? Recorder::RunAccessWritten : 0u)});
+    }
+}
+
+void ShaderResources::MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const {
+    const auto guestRange = [&](const Allocation& item) {
+        const auto begin = item.address - item.adjustment;
+        return std::pair<std::uint64_t, std::uint64_t>{begin, begin + GuestBufferMemory::ViewBytes(item.size, item.adjustment)};
+    };
+    const auto inPlace = [](const DrawBindings::Snapshot& snapshot) { return snapshot.buffer == nullptr; };
+    const auto moved = [&](std::size_t index) { return std::any_of(bindings.snapshots.begin(), bindings.snapshots.end(), [&](const DrawBindings::Snapshot& snapshot) { return inPlace(snapshot) && snapshot.allocation == index; }); };
+    for (const auto& snapshot : bindings.snapshots) {
+        if (!inPlace(snapshot) || snapshot.allocation >= allocations.size()) continue;
+        const auto [begin, end] = guestRange(allocations[snapshot.allocation]);
+        std::erase_if(out, [&](const std::array<std::uint64_t, 3>& access) {
+            if (access[2] != 0 || access[0] < begin || access[1] > end) return false;
+            for (std::size_t index = 0; index < allocations.size(); ++index) {
+                if (!allocations[index].guest || moved(index)) continue;
+                const auto [otherBegin, otherEnd] = guestRange(allocations[index]);
+                if (otherBegin < access[1] && access[0] < otherEnd) return false;
+            }
+            return true;
+        });
+    }
+    for (const auto& snapshot : bindings.snapshots) {
+        if (inPlace(snapshot)) out.push_back({snapshot.address, snapshot.address + snapshot.bytes, 0});
     }
 }
 

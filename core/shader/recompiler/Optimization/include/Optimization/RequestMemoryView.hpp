@@ -17,8 +17,10 @@ public:
 private:
     static bool ReadGuestMemory(void* userContext, std::uint64_t address, std::uint32_t* value);
     static bool Covered(void* userContext, std::uint64_t address, std::uint64_t bytes);
+    static std::uint64_t LayoutGeneration(void* userContext, std::uint64_t address, std::uint64_t bytes);
 
     std::vector<MemoryRegion> regions;
+    std::uint64_t extents = 0;
 };
 
 }

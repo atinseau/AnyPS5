@@ -31,6 +31,7 @@ public:
     PipelineCache& operator=(const PipelineCache&) = delete;
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
+    bool LoadedFromFile() const { return loadedFromFile; }
     void SaveNow();
     void SaveUnlessBusy();
     static std::uint64_t MappedSaves();
@@ -72,6 +73,7 @@ private:
     VkPipelineCache cache = VK_NULL_HANDLE;
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
+    bool loadedFromFile = false;
     bool holdsFile = false;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;

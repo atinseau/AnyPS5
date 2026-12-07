@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -8,10 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -68,12 +71,72 @@ void classifyFirstEntry(TableCache& cache, std::uint64_t hash, const std::vector
     while (at < common && std::memcmp(&first.ranges[at], &ranges[at], sizeof(ranges[at])) == 0) ++at;
     const auto begin = at < ranges.size() ? ranges[at].begin : at < first.ranges.size() ? first.ranges[at].begin : 0;
     ++(begin < 0x10000000ull ? classes.firstDiffersLow : classes.firstDiffersHeap);
+    if (begin < 0x10000000ull) return;
+    if (first.ranges.size() != ranges.size()) ++classes.heapCountChanged;
+    const auto same = [](const ShaderRecompiler::BdaAbi::Range& left, const ShaderRecompiler::BdaAbi::Range& right) { return std::memcmp(&left, &right, sizeof(left)) == 0; };
+    if (at >= common) {
+        ++classes.heapTail;
+        return;
+    }
+    const auto& now = ranges[at];
+    const auto& before = first.ranges[at];
+    if (now.begin == before.begin && now.end == before.end && now.permissions == before.permissions) ++classes.heapDeviceOnly;
+    else if (at + 1 < ranges.size() && same(ranges[at + 1], before)) ++classes.heapInserted;
+    else if (at + 1 < first.ranges.size() && same(now, first.ranges[at + 1])) ++classes.heapRemoved;
+    else if (now.begin != before.begin || now.end != before.end) ++classes.heapBounds;
+    else ++classes.heapPermissions;
 }
 
 TableCache& Tables() {
     static TableCache cache;
     return cache;
 }
+
+enum class TableStep : std::size_t { Setup, Gather, Lookup, Alloc, Write, Cache, Count };
+
+struct TableStepTotals {
+    std::atomic<std::uint64_t> tables{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(TableStep::Count)> ns{};
+};
+
+TableStepTotals& TableSteps() {
+    static TableStepTotals totals;
+    return totals;
+}
+
+std::atomic<std::uint64_t> deviceTables{0};
+std::atomic<std::uint64_t> deviceTableFallbacks{0};
+
+static_assert(std::tuple_size_v<decltype(BdaResources::TableCacheStats::stepNs)> == static_cast<std::size_t>(TableStep::Count));
+
+bool tableStepsProfiled() {
+    static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profiled;
+}
+
+class TableStepTimer {
+public:
+    TableStepTimer() : on(tableStepsProfiled()), last(on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+    TableStepTimer(const TableStepTimer&) = delete;
+    TableStepTimer& operator=(const TableStepTimer&) = delete;
+    ~TableStepTimer() {
+        if (!on) return;
+        auto& totals = TableSteps();
+        totals.tables.fetch_add(1, std::memory_order_relaxed);
+        for (std::size_t step = 0; step < ns.size(); ++step) totals.ns[step].fetch_add(ns[step], std::memory_order_relaxed);
+    }
+    void Mark(TableStep step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        ns[static_cast<std::size_t>(step)] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
+        last = now;
+    }
+
+private:
+    bool on;
+    std::chrono::steady_clock::time_point last;
+    std::array<std::uint64_t, static_cast<std::size_t>(TableStep::Count)> ns{};
+};
 
 bool tableCacheEnabled() {
     static const bool disabled = std::getenv("APS5_NO_BDA_TABLE_CACHE") != nullptr;
@@ -325,6 +388,7 @@ std::uint32_t BdaResources::StorePageSlots() {
 
 BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memory, bool reportOnly) : reportOnly(reportOnly), textureService(context.textureService) {
     namespace Abi = ShaderRecompiler::BdaAbi;
+    TableStepTimer timer;
     static_assert(std::endian::native == std::endian::little);
     Require(Abi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA fault buffer exceeds storage buffer range limit");
     const auto spans = memory.AddressStoreSpans();
@@ -352,12 +416,14 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         }
         attachStorePages();
     }
+    timer.Mark(TableStep::Setup);
     const auto cached = memory.CachedAddressTable();
     std::vector<ShaderRecompiler::BdaAbi::Range> built;
     if (!cached.has_value()) built = memory.AddressRanges();
     const auto& addressRanges = cached.has_value() ? *cached->ranges : built;
     const auto serial = cached.has_value() ? cached->serial : 0;
     auto guardSerial = MultisampleTargetRangeGeneration();
+    timer.Mark(TableStep::Gather);
     if (tableCacheEnabled() && serial != 0) {
         auto& cache = Tables();
         std::lock_guard lock(cache.mutex);
@@ -375,12 +441,14 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 ++cache.classes.spaceTables;
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                timer.Mark(TableStep::Lookup);
                 return;
             }
             cache.entries.erase(it);
             break;
         }
     }
+    timer.Mark(TableStep::Lookup);
     auto filtered = ExcludeMultisampleTargetRanges(context.device, addressRanges, guardSerial);
     tableGuardSerial = guardSerial;
     const auto& ranges = filtered.has_value() ? *filtered : addressRanges;
@@ -388,6 +456,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     Require(ranges.size() <= (std::numeric_limits<std::size_t>::max() - sizeof(ShaderRecompiler::BdaAbi::Header)) / sizeof(ShaderRecompiler::BdaAbi::Range), "BDA table size overflow");
     tableBytes = sizeof(ShaderRecompiler::BdaAbi::Header) + ranges.size() * sizeof(ShaderRecompiler::BdaAbi::Range);
     Require(tableBytes <= context.limits.maxStorageBufferRange && ShaderRecompiler::BdaAbi::FaultBufferBytes <= context.limits.maxStorageBufferRange, "BDA descriptors exceed storage buffer range limit");
+    timer.Mark(TableStep::Gather);
     auto& cache = Tables();
     std::uint64_t hash = 0;
     if (tableCacheEnabled()) {
@@ -428,17 +497,31 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
                 }
                 table = std::move(shared);
                 cache.entries.splice(cache.entries.begin(), cache.entries, it);
+                timer.Mark(TableStep::Lookup);
                 return;
             }
             ++it;
         }
     }
+    timer.Mark(TableStep::Lookup);
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
-    table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    timer.Mark(TableStep::Write);
+    std::shared_ptr<Buffer> placed;
+    if (RuntimeSwitches::Set(RuntimeSwitch::DeviceBdaTables)) {
+        try {
+            placed = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            deviceTables.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception&) {
+            deviceTableFallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    table = placed != nullptr ? std::move(placed) : std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    timer.Mark(TableStep::Alloc);
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
     std::memcpy(table->Bytes().data(), &header, sizeof(header));
     if (!ranges.empty()) std::memcpy(table->Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+    timer.Mark(TableStep::Write);
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -451,6 +534,7 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
         if (serial != 0) cache.entries.front().spaceKeys.emplace_back(serial, guardSerial);
         while (cache.entries.size() > tableCacheEntries()) cache.entries.pop_back();
     }
+    timer.Mark(TableStep::Cache);
 }
 
 BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
@@ -460,6 +544,11 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
     stats.hits = cache.hits;
     stats.misses = cache.misses;
     stats.held = cache.entries.size();
+    auto& steps = TableSteps();
+    stats.timedTables = steps.tables.load(std::memory_order_relaxed);
+    stats.deviceTables = deviceTables.load(std::memory_order_relaxed);
+    stats.deviceTableFallbacks = deviceTableFallbacks.load(std::memory_order_relaxed);
+    for (std::size_t step = 0; step < stats.stepNs.size(); ++step) stats.stepNs[step] = steps.ns[step].load(std::memory_order_relaxed);
     return stats;
 }
 

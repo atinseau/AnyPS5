@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -144,6 +145,14 @@ bool DrawKeySightings::SeenBefore(std::uint64_t key) {
 std::atomic<std::uint64_t>& Driver::drawCacheUseful() {
     static std::atomic<std::uint64_t> useful{0};
     return useful;
+}
+
+void Driver::noteDrawDataHit() {
+    if (!Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::DrawBackoffNeedsReuse)) drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
+}
+
+void Driver::noteDrawDataStagesReused(std::uint64_t stages) {
+    if (stages != 0 && Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::DrawBackoffNeedsReuse)) drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
 }
 
 namespace {

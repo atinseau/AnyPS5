@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Idle release of retained pool allocations](../../../core/libs/prx/libSceAgcDriver/Graphics/src/BufferPool.cpp) (libSceAgcDriver) - an allocation the buffer pool retains (host, device and small device buffers and pooled image memory) is destroyed by the first release that follows the third present after it was retained, once it has been retained for at least 10 s; a buffer used less often is recreated at its next use. The two presents and 10 s were chosen from the `[bufferpool]` counters of one title (PPSA38500 on an RTX 4090 under Windows, where the device tiers kept every allocation they made and each GiB of device memory is charged to the process commit), not measured against console behaviour; the recreation cost at higher present rates is unmeasured. The scan runs once per present under the pool mutex and the releasing thread destroys what it finds, which after a scene change can be hundreds of allocations at once. Slab blocks keep one empty block per slot size and partly used blocks are not compacted, so slab memory is only returned when a whole block empties.

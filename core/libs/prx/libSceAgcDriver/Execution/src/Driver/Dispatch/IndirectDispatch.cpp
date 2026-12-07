@@ -1,13 +1,19 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace AgcDriver::DriverDetail {
 
@@ -26,6 +32,58 @@ const char* IndirectPathName(int path) {
     case IndirectWorkgroupMemory: return "device memory LDS";
     default: return "unknown";
     }
+}
+
+bool SkippedDispatchPrebuildEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
+    return enabled;
+}
+
+constexpr std::size_t SkippedPrebuildItemLimit = 64;
+constexpr std::uint64_t SkippedPrebuildByteLimit = 256ull << 20u;
+constexpr std::size_t SkippedPrebuildKeysPerProgram = 4;
+
+struct SkippedPrebuilds {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> programKeys;
+    std::size_t items = 0;
+    std::uint64_t bytes = 0;
+};
+
+SkippedPrebuilds& SkippedPrebuildState() {
+    static auto* state = new SkippedPrebuilds();
+    return *state;
+}
+
+class SkippedPrebuildTicket {
+public:
+    explicit SkippedPrebuildTicket(std::uint64_t bytes) : bytes(bytes) {}
+    ~SkippedPrebuildTicket() {
+        auto& state = SkippedPrebuildState();
+        std::lock_guard lock(state.mutex);
+        --state.items;
+        state.bytes -= bytes;
+    }
+    SkippedPrebuildTicket(const SkippedPrebuildTicket&) = delete;
+    SkippedPrebuildTicket& operator=(const SkippedPrebuildTicket&) = delete;
+
+private:
+    std::uint64_t bytes;
+};
+
+std::shared_ptr<SkippedPrebuildTicket> AdmitSkippedPrebuild(std::uint64_t address, std::uint64_t key, std::uint64_t bytes) {
+    auto& state = SkippedPrebuildState();
+    std::unique_lock lock(state.mutex, std::try_to_lock);
+    if (!lock.owns_lock() || state.items >= SkippedPrebuildItemLimit || bytes > SkippedPrebuildByteLimit - state.bytes) return nullptr;
+    auto& keys = state.programKeys[address];
+    if (std::ranges::find(keys, key) == keys.end()) {
+        if (keys.size() >= SkippedPrebuildKeysPerProgram) return nullptr;
+        keys.push_back(key);
+    }
+    auto ticket = std::make_shared<SkippedPrebuildTicket>(bytes);
+    ++state.items;
+    state.bytes += bytes;
+    return ticket;
 }
 
 }
@@ -59,6 +117,22 @@ void Driver::noteColdIndirectSkip(std::uint64_t address, std::size_t words, std:
     }
 }
 
+void Driver::prebuildSkippedDispatch(const std::shared_ptr<VulkanDevice>& localDevice, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, std::uint64_t address) {
+    if (!SkippedDispatchPrebuildEnabled() || localDevice->ComputePipelineAhead(*compiledResult) != VulkanDevice::PipelineAhead::Start) return;
+    bool submitted = false;
+    try {
+        if (auto ticket = AdmitSkippedPrebuild(address, compiledResult->PipelineVariantId(), compiledResult->spirv.size() * sizeof(std::uint32_t))) {
+            submitted = TrySubmitComputePrebuild([ticket = std::move(ticket), localDevice, compiledResult, address] {
+                try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
+            });
+        }
+    } catch (...) {
+        localDevice->ReleaseComputePipelineAhead(*compiledResult);
+        throw;
+    }
+    if (!submitted) localDevice->ReleaseComputePipelineAhead(*compiledResult);
+}
+
 int Driver::indirectArgumentsPath(std::span<const std::uint32_t> packet, std::uint64_t arguments) {
     static const bool gpuIndirect = std::getenv("APS5_NO_GPU_INDIRECT") == nullptr;
     if (!gpuIndirect) return IndirectDisabled;
@@ -85,7 +159,7 @@ std::string Driver::describeIndirectSource() {
 std::array<std::uint32_t, 5> Driver::readDispatchArguments(std::uint32_t queue, std::uint64_t arguments, std::uint32_t initiator) {
     recordQueuedLabelsBeforeRead(queue);
     if (!resolvingAhead()) {
-        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::IndirectArgs);
         std::lock_guard gpuLock(GuestMemory::GpuMutex());
         Graphics::FinishLeaseWork();
     }

@@ -1,6 +1,7 @@
 #include <limits>
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include <array>
@@ -210,6 +211,45 @@ void SyncedWithinTwiceTheBudget() {
     }
     Expect(recorder.Submissions() == 6 && recorder.InFlightKeptBytes() == 0, "six synced budget batches made " + std::to_string(recorder.Submissions()) + " submissions and left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight");
     Expect(!batches[4].expired() && !batches[5].expired(), "the newest two synced batches released their kept objects before the unlock");
+}
+
+void InFlightWithinFourBudgetsWhenWide() {
+    mock = MockDevice{};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const bool started = RuntimeSwitches::Set(RuntimeSwitch::WideKeptBytes);
+    RuntimeSwitches::Assign(RuntimeSwitch::WideKeptBytes, true);
+    {
+        Recorder recorder(mockContext());
+        for (int batch = 0; batch < 6; ++batch) {
+            recorder.Keep(std::make_shared<int>(batch), Budget);
+            recorder.BoundKeptBytes();
+            Expect(recorder.InFlightKeptBytes() <= 4 * Budget, "with APS5_WIDE_KEPT_BYTES, batch " + std::to_string(batch) + " left " + std::to_string(recorder.InFlightKeptBytes()) + " kept bytes in flight, more than four budgets");
+        }
+        Expect(recorder.Submissions() == 6 && recorder.InFlightBatches() == 4 && recorder.InFlightKeptBytes() == 4 * Budget, "with APS5_WIDE_KEPT_BYTES, six budget batches did not leave the newest four in flight");
+        Expect(mock.fenceWaits == 2, "with APS5_WIDE_KEPT_BYTES, the recorder waited for " + std::to_string(mock.fenceWaits) + " batches, not the two oldest");
+        RuntimeSwitches::Assign(RuntimeSwitch::WideKeptBytes, false);
+        recorder.Keep(std::make_shared<int>(6), Budget);
+        recorder.BoundKeptBytes();
+        Expect(recorder.InFlightBatches() == 2 && recorder.InFlightKeptBytes() == 2 * Budget && mock.fenceWaits == 5, "once APS5_WIDE_KEPT_BYTES was cleared, the recorder did not wait back down to twice the budget");
+        recorder.Sync();
+    }
+    RuntimeSwitches::Assign(RuntimeSwitch::WideKeptBytes, started);
+}
+
+int WideFromEnvironment() {
+    try {
+        Expect(RuntimeSwitches::Set(RuntimeSwitch::WideKeptBytes), "APS5_WIDE_KEPT_BYTES=1 did not start the switch set");
+        InFlightWithinFourBudgetsWhenWide();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return 1;
+    }
+    if (failures != 0) {
+        std::fprintf(stderr, "%d recorder kept bytes checks failed\n", failures);
+        return 1;
+    }
+    std::printf("recorder kept bytes tests passed with APS5_WIDE_KEPT_BYTES set\n");
+    return 0;
 }
 
 void CountFollowsEveryPath() {
@@ -429,7 +469,8 @@ void FailedSubmission(VkResult endResult, VkResult submitResult, VkResult idleRe
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "wide") return WideFromEnvironment();
     try {
         {
             mock = MockDevice{};
@@ -458,6 +499,7 @@ int main() {
         OpenBatchUnderBudget();
         InFlightWithinTwiceTheBudget();
         SyncedWithinTwiceTheBudget();
+        InFlightWithinFourBudgetsWhenWide();
         CountFollowsEveryPath();
         SharedOwnerCountsOncePerBatch();
         RetentionGrowsWithoutDuplicates();

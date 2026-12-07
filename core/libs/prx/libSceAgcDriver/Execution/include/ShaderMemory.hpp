@@ -82,8 +82,22 @@ public:
     static void CountHandleMemo(bool hit);
     struct SupplyCounts {
         std::uint64_t shared, copied, spilled;
+        std::uint64_t sharedOverPages = 0;
+        std::uint64_t pageWordsMoved = 0;
+        std::uint64_t refusedWordwise = 0;
+        std::uint64_t refusedKept = 0;
+        std::uint64_t refusedDiffering = 0;
+        std::uint64_t verified = 0;
+        std::uint64_t mismatches = 0;
+        std::uint64_t checked = 0;
+        std::uint64_t checkedWords = 0;
+        std::uint64_t stale = 0;
+        std::uint64_t staleWords = 0;
+        std::uint64_t stampsOverStale = 0;
+        std::uint64_t stampsRefused = 0;
     };
     static SupplyCounts Supplies();
+    enum class PageShare : std::uint8_t { Shared, Wordwise, Kept, Differs, Count };
     [[nodiscard]] std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> SuppliedBlocks() const;
     [[nodiscard]] std::size_t Bytes() const;
     struct VouchCounts {
@@ -151,6 +165,13 @@ private:
     static ShaderRecompiler::SrtWriteStamp stampWrites(void* context, std::uint64_t address, std::uint64_t bytes);
     static bool unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp);
     static bool supplyWords(void* context, const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>& words);
+    static std::uint64_t layoutGeneration(void* context, std::uint64_t address, std::uint64_t bytes);
+    enum class OverPages : std::uint8_t { Copy, Share, Verify };
+    [[nodiscard]] PageShare pagesHold(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched) const;
+    [[nodiscard]] OverPages shareOverPages(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched) const;
+    std::uint64_t movePageMarks(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched);
+    [[nodiscard]] bool pagesMatch(const ShaderRecompiler::SrtGuestWords& words) const;
+    [[nodiscard]] bool suppliedMatchGuest(std::uint64_t begin, std::uint64_t end) const;
     bool invalidateRawPages();
     bool pagesCurrent();
     static bool snapshotCurrent(void* context, std::span<const ShaderRecompiler::RegisteredImageView> views);

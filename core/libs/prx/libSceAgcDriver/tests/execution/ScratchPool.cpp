@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -372,8 +373,27 @@ void RunContention(AgcDriver::VulkanDevice& device, const char* label, const Wor
     }
 }
 
+void RequireZeroHeader(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& result, const std::string& name) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto [header, headerBytes] = AgcDriver::VulkanDeviceTestAccess::HeaderOf(device, result);
+    Require(header != VK_NULL_HANDLE && headerBytes != 0u, name + ": the dispatches created no scratch pool");
+    AgcDriver::Graphics::Buffer readback(context, headerBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    {
+        AgcDriver::Graphics::CommandBatch batch(context);
+        AgcDriver::Graphics::CopyBuffer(context, batch.Handle(), header, 0, readback.Handle(), 0, headerBytes);
+        AgcDriver::Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+    }
+    readback.Invalidate();
+    const auto* words = reinterpret_cast<const std::uint32_t*>(readback.Bytes().data());
+    for (std::uint64_t word = 0; word < headerBytes / 4u; ++word) {
+        Require(words[word] == 0u, name + ": header word " + std::to_string(word) + " reads " + Hex(words[word]));
+    }
+}
+
 void RunDiscardedInitialization(AgcDriver::VulkanDevice& device) {
-    const std::string name = "scratch pool initialization after a discarded batch";
+    const bool streamed = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::ScratchPoolStreamZero);
+    const std::string name = std::string("scratch pool initialization after a discarded batch") + (streamed ? ", header zeroed in the dispatch stream" : "");
     constexpr std::uint32_t waveSize = 32u;
     constexpr std::uint32_t threads = waveSize * 2u;
     const auto code = ContentionKernel(waveSize);
@@ -404,20 +424,7 @@ void RunDiscardedInitialization(AgcDriver::VulkanDevice& device) {
     }
     AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
     Require(discarded, name + ": the first batch was not discarded");
-    const auto [header, headerBytes] = AgcDriver::VulkanDeviceTestAccess::HeaderOf(device, result);
-    Require(header != VK_NULL_HANDLE && headerBytes != 0u, name + ": the dispatches created no scratch pool");
-    AgcDriver::Graphics::Buffer readback(context, headerBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    {
-        AgcDriver::Graphics::CommandBatch batch(context);
-        AgcDriver::Graphics::CopyBuffer(context, batch.Handle(), header, 0, readback.Handle(), 0, headerBytes);
-        AgcDriver::Graphics::RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-        batch.SubmitAndWait();
-    }
-    readback.Invalidate();
-    const auto* words = reinterpret_cast<const std::uint32_t*>(readback.Bytes().data());
-    for (std::uint64_t word = 0; word < headerBytes / 4u; ++word) {
-        Require(words[word] == 0u, name + ": header word " + std::to_string(word) + " reads " + Hex(words[word]) + " after the discarded batch");
-    }
+    if (!streamed) RequireZeroHeader(device, result, name + " after the discarded batch");
     device.Dispatch(result, ContentionGroups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
     for (std::uint32_t lane = 0; lane < lanes; ++lane) {
@@ -426,6 +433,7 @@ void RunDiscardedInitialization(AgcDriver::VulkanDevice& device) {
             Require(value == lane * 4u + k, name + ": lane " + std::to_string(lane) + " dword " + std::to_string(k) + " read " + Hex(value) + " after the retry");
         }
     }
+    RequireZeroHeader(device, result, name + " after the retry");
 }
 
 void RunEviction(AgcDriver::VulkanDevice& device) {
@@ -478,17 +486,21 @@ int main() {
         if (!device) return VulkanTestSkipped;
         const bool wave64 = device->Target().subgroupSize >= 32u;
         RunPlain(*device);
-        RunDiscardedInitialization(*device);
-        RunEviction(*device);
-        for (const std::uint32_t waveSize : {32u, 64u}) {
-            if (waveSize == 64u && !wave64) continue;
-            for (const Form form : {Form::Table, Form::Literal, Form::Computed}) {
-                RunAlias(*device, form, false, waveSize);
-                RunAlias(*device, form, true, waveSize);
+        for (const bool streamed : {false, true}) {
+            AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::ScratchPoolStreamZero, streamed);
+            std::printf("scratch pool headers zeroed %s\n", streamed ? "in the dispatch stream" : "by a waited batch");
+            RunDiscardedInitialization(*device);
+            RunEviction(*device);
+            for (const std::uint32_t waveSize : {32u, 64u}) {
+                if (waveSize == 64u && !wave64) continue;
+                for (const Form form : {Form::Table, Form::Literal, Form::Computed}) {
+                    RunAlias(*device, form, false, waveSize);
+                    RunAlias(*device, form, true, waveSize);
+                }
+                RunCallee(*device, waveSize);
+                RunContention(*device, "isolation", ContentionKernel(waveSize), waveSize, false);
+                RunContention(*device, "divergent exit", DivergentExitKernel(waveSize), waveSize, true);
             }
-            RunCallee(*device, waveSize);
-            RunContention(*device, "isolation", ContentionKernel(waveSize), waveSize, false);
-            RunContention(*device, "divergent exit", DivergentExitKernel(waveSize), waveSize, true);
         }
         std::puts("scratch pool tests passed");
         return 0;

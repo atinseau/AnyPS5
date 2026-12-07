@@ -470,8 +470,17 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
+        static const auto deltaWait = [] {
+            const auto milliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_DELTA_WAIT_MS"), 10000);
+            if (milliseconds == 0 || milliseconds > 600000) {
+                throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_DELTA_WAIT_MS must be between 1 and 600000");
+            }
+            return std::chrono::milliseconds(milliseconds);
+        }();
+        if (!driver.WaitSettledFor(deltaWait)) {
+            const auto reason = "stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within " +
+                                std::to_string(deltaWait.count()) + " ms";
+            stop(reason.c_str());
             return;
         }
         std::tie(accepted, completed) = driver.SerialProgress();
@@ -586,15 +595,26 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
 void FrameRecorder::start() {
     constexpr std::uint64_t MaxStartAttempts = 600;
     constexpr std::uint64_t WaitingReportEvery = 50;
+    static const auto idleWait = [] {
+        const auto milliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_START_WAIT_MS"), 10000);
+        if (milliseconds == 0 || milliseconds > 600000) {
+            throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_START_WAIT_MS must be between 1 and 600000");
+        }
+        return std::chrono::milliseconds(milliseconds);
+    }();
     ++startAttempts;
     auto& driver = DriverDetail::Driver::Get();
-    if (unrecordedAccepts.load(std::memory_order_acquire) != 0 || !(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10)))) {
+    const auto accepts = unrecordedAccepts.load(std::memory_order_acquire);
+    const auto waitingSince = std::chrono::steady_clock::now();
+    if (accepts != 0 || !(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(idleWait))) {
         if (startAttempts >= MaxStartAttempts) {
             std::fprintf(stderr, "[frame-capture] giving up: the driver was not idle, or a guest call was still being accepted, at all of %llu frame boundaries\n", static_cast<unsigned long long>(startAttempts));
             state = State::Done;
         } else if (startAttempts == 1 || startAttempts % WaitingReportEvery == 0) {
-            std::fprintf(stderr, "[frame-capture] waiting to start the capture: the driver was not idle, or a guest call was still being accepted, at %llu of up to %llu frame boundaries\n",
-                    static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(MaxStartAttempts));
+            const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitingSince).count();
+            std::fprintf(stderr, "[frame-capture] waiting to start the capture: at %llu of up to %llu frame boundaries (%llu calls being accepted, %.1f ms elapsed of %lld ms allowed for idle GPU work)\n",
+                    static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(MaxStartAttempts),
+                    static_cast<unsigned long long>(accepts), elapsed, static_cast<long long>(idleWait.count()));
         }
         return;
     }
@@ -704,6 +724,15 @@ std::string FrameRecorder::header() const {
 }
 
 std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
+#if defined(_WIN32) || defined(__linux__)
+    const auto accessFor = [](const GuestAllocations::Range& allocation) {
+        std::uint32_t access = 0;
+        if (allocation.readable) access |= FrameRangeAccess::Readable;
+        if (allocation.writable) access |= FrameRangeAccess::Writable;
+        if (allocation.gpu) access |= FrameRangeAccess::Gpu | (allocation.gpuWritable ? FrameRangeAccess::GpuWritable : FrameRangeAccess::GpuReadOnly);
+        return access;
+    };
+#endif
 #ifdef _WIN32
     std::uintptr_t base = 0;
     std::size_t size = 0;
@@ -716,7 +745,7 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = first < base || end > base + size;
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = accessFor(*allocation);
         for (auto address = first; address < end;) {
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), &info, sizeof(info)) == 0) throw std::runtime_error("frame capture: VirtualQuery failed inside the guest arena");
@@ -752,7 +781,7 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = first < base || end > base + size;
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = accessFor(*allocation);
         HostMapping::Walk(first, end, "frame capture", [&](const HostMapping::Mapping& mapping) {
             if (!mapping.readable && !mapping.writable && !mapping.executable) return;
             const auto add = [&](std::uint64_t address, std::uint64_t regionEnd, bool readable) {

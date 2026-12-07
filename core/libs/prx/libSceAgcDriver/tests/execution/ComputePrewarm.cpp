@@ -310,6 +310,27 @@ void PrewarmFailureTest() {
     std::puts("compute prewarm failure: a dispatch ahead of a prewarm that failed is deferred to an ahead build of its own instead of building at use");
 }
 
+void QueuedAtUseTest() {
+    using Ahead = AgcDriver::VulkanDevice::PipelineAhead;
+    Block compute(BlockBytes);
+    const auto device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the device could not be opened");
+    device->WaitForPipelineJournalReplay();
+    ComputeProgram program(*device, compute);
+    const auto atUse = ShaderRecompiler::Recompile(program.request);
+    Require(device->ComputePipelineAhead(atUse) == Ahead::Start, "the pipeline was not queued for a build ahead");
+    Require(device->ComputePipelineAhead(atUse) == Ahead::Building, "a pipeline queued for a build ahead was not reported as building");
+    Dispatch(*device, program, atUse, compute, "the first use of a pipeline queued for a build ahead that has not started");
+    Require(device->ComputePipelinesCreated() == 1u, "the first use of a pipeline queued for a build ahead created " + std::to_string(device->ComputePipelinesCreated()) + " pipelines, expected 1");
+    Require(device->ComputePipelineAhead(atUse) == Ahead::Built, "the pipeline its first use built was not found built while its build ahead was still queued");
+    device->PrebuildComputePipeline(atUse, program.Address());
+    Require(device->ComputePipelinesCreated() == 1u, "the queued build ahead built the pipeline its first use had built: " + std::to_string(device->ComputePipelinesCreated()) + " pipelines created");
+    Require(device->ComputePipelineAhead(atUse) == Ahead::Built && device->AwaitComputePipelineAhead(atUse, std::chrono::steady_clock::now()), "the pipeline was not settled once its queued build ahead ran");
+    Dispatch(*device, program, atUse, compute, "a second dispatch after the queued build ahead ran");
+    Require(device->ComputePipelinesCreated() == 1u, "a later dispatch built the pipeline again: " + std::to_string(device->ComputePipelinesCreated()) + " pipelines created");
+    std::puts("compute prewarm queued at use: the first use of a pipeline whose build ahead is queued but not started builds it once without waiting, and the build ahead then finds it built");
+}
+
 std::set<std::uint32_t> ProcessThreads(bool belowNormalOnly) {
     std::set<std::uint32_t> threads;
 #ifdef _WIN32
@@ -845,6 +866,7 @@ int main(int argc, char** argv) {
         if (mode == "--refused-at-use") RefusedAtUseTest();
         else if (mode == "--await-prewarming") AwaitPrewarmingTest();
         else if (mode == "--prewarm-failure") PrewarmFailureTest();
+        else if (mode == "--queued-at-use") QueuedAtUseTest();
         else if (mode == "--predict") PredictTest(false);
         else if (mode == "--predict-current") PredictTest(true);
         else if (mode == "--import") ImportTest(directory);

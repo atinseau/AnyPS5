@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -1371,8 +1372,8 @@ void verifyPlanRetentionChains() {
         code.insert(code.end(), {0x34141482u, 0xe0301000u, 0x80060b0au, 0xbf8c0000u, 0x7e28050bu, 0xf4000540u, 0x28000000u, 0xf4080700u, 0xfa000020u, 0xbf8c0000u, 0xbf078015u, 0xbf840002u, 0xe0700000u, 0x80070000u, 0xbf810000u});
         const std::array<std::uint32_t, 2> userData{0x10000u, 0u};
         const auto plan = GetResourcePlan(FrontendRequest(code, userData));
-        kept.push_back(plan->valueStorage.Size());
-        conditions.push_back(static_cast<std::size_t>(std::ranges::count_if(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })));
+        kept.push_back(!plan->compact.values.empty() ? plan->compact.values.size() : plan->valueStorage.Size());
+        conditions.push_back(!plan->compact.values.empty() ? static_cast<std::size_t>(std::ranges::count_if(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; })) : static_cast<std::size_t>(std::ranges::count_if(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })));
     }
     require(conditions.front() != 0u, "plan retention: the program's plan keeps no branch condition, so the test does not reach the condition's values");
     require(kept[0] == kept[1] && kept[1] == kept[2], ("plan retention: the plan keeps " + std::to_string(kept[0]) + ", " + std::to_string(kept[1]) + " and " + std::to_string(kept[2]) + " values for vector chains of 1, 16 and 64 steps before the scalar load its branch condition reads; it must keep only what the condition's evaluation can reach").c_str());
@@ -3517,7 +3518,7 @@ void verifyLaneMaskGuardedDescriptorSources() {
     fill(invalid, Zero);
     const auto plan = GetResourcePlan(request);
     require(plan->info.images.size() == 1u && plan->info.samplers.size() == 1u, "lane-mask guarded sources: the image and its sampler were not planned");
-    require(!plan->controlFlow.empty() && std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; }), "lane-mask guarded sources: the VCC branch around the image kept no condition");
+    require(!plan->controlFlow.empty() && (!plan->compact.values.empty() ? std::ranges::any_of(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; }) : std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })), "lane-mask guarded sources: the VCC branch around the image kept no condition");
     for (const auto mode : {Zero, NegativeZero}) {
         fill(invalid, mode);
         AgcDriver::ShaderMemory memory({});
@@ -3580,7 +3581,7 @@ void verifyExecGuardedDescriptorSources() {
     fill(invalid, 0u);
     const auto plan = GetResourcePlan(request);
     require(plan->info.images.size() == 1u && plan->info.samplers.size() == 1u, "exec guarded sources: the image and its sampler were not planned");
-    require(!plan->controlFlow.empty() && std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; }), "exec guarded sources: the EXEC branch around the image kept no condition");
+    require(!plan->controlFlow.empty() && (!plan->compact.values.empty() ? std::ranges::any_of(plan->compact.conditions, [](std::uint32_t condition) { return condition != CompactResourcePlan::NoValue; }) : std::ranges::any_of(plan->controlFlow, [](const ResourceBlock& block) { return block.condition != nullptr; })), "exec guarded sources: the EXEC branch around the image kept no condition");
     {
         fill(invalid, 0u);
         AgcDriver::ShaderMemory memory({});
@@ -5027,6 +5028,145 @@ AgcDriver::ShaderMemory::PendingWrite RacingTableWrite(std::uint64_t address, st
     return AgcDriver::ShaderMemory::PendingWrite::None;
 }
 
+int verifySupplyOverFetchedPages() {
+    using namespace ShaderRecompiler;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+    using Counts = AgcDriver::ShaderMemory::SupplyCounts;
+    constexpr std::uint32_t Records = 4096;
+    constexpr std::size_t Bytes = Records * 32u;
+    constexpr std::uint64_t Words = Records * 8u;
+    const bool verify = std::getenv("APS5_VERIFY_SHARE_SUPPLIED_WORDS") != nullptr;
+    const auto sortedDisjoint = [](const std::vector<MemoryRegion>& regions) {
+        for (std::size_t index = 1; index < regions.size(); index++) {
+            if (regions[index - 1].guestAddress + regions[index - 1].bytes.size() > regions[index].guestAddress) return false;
+        }
+        return true;
+    };
+    const auto holds = [](const std::vector<MemoryRegion>& regions, const std::uint32_t* table, std::size_t bytes, const std::uint32_t* expected) {
+        const auto begin = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(table));
+        std::size_t found = 0;
+        for (const auto& region : regions) {
+            const auto from = std::max(region.guestAddress, begin);
+            const auto to = std::min(region.guestAddress + region.bytes.size(), begin + bytes);
+            if (from >= to) continue;
+            if (std::memcmp(region.bytes.data() + (from - region.guestAddress), reinterpret_cast<const std::byte*>(expected) + (from - begin), static_cast<std::size_t>(to - from)) != 0) return false;
+            found += static_cast<std::size_t>(to - from);
+        }
+        return found == bytes;
+    };
+    const auto since = [](const Counts& before) {
+        const auto after = AgcDriver::ShaderMemory::Supplies();
+        return Counts{after.shared - before.shared, after.copied - before.copied, after.spilled - before.spilled, after.sharedOverPages - before.sharedOverPages, after.pageWordsMoved - before.pageWordsMoved, after.refusedWordwise - before.refusedWordwise, after.refusedKept - before.refusedKept, after.refusedDiffering - before.refusedDiffering, after.verified - before.verified, after.mismatches - before.mismatches};
+    };
+    alignas(4096) static TableGuest wholeGuest;
+    alignas(4096) static TableGuest halfGuest;
+    const auto run = [&](bool switched) {
+        const std::string arm = switched ? "switch set" : "switch unset";
+        auto* heap = AllocateWatchedTable(Bytes);
+        for (std::uint32_t record = 0; record < Records; record++) {
+            const auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + (record % 1024u) * 256ull)), TableFormat8888UNorm, TableType2D, 1u + record % 5u);
+            std::copy(words.begin(), words.end(), heap + static_cast<std::size_t>(record) * 8u);
+        }
+        const std::vector<std::uint32_t> original(heap, heap + Bytes / sizeof(std::uint32_t));
+        if (AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(heap), Bytes) == 0) return false;
+        FillTableSrt(wholeGuest, heap, 32u, Records);
+        FillTableSrt(halfGuest, heap, 32u, Records / 2u);
+        const auto wholeUserData = TableUserData(wholeGuest);
+        const auto halfUserData = TableUserData(halfGuest);
+        const auto wholeRequest = TableRequest(TableWholeCode, wholeUserData);
+        const auto halfRequest = TableRequest(TableWholeCode, halfUserData);
+        ImageTableSnapshot expected;
+        {
+            AgcDriver::ShaderMemory warm({});
+            expected = warm.Capture(wholeRequest)->snapshot.tables;
+        }
+        Switches::Assign(RuntimeSwitch::ShareSuppliedWords, switched);
+        AgcDriver::ShaderMemory memory({});
+        const auto half = memory.Capture(halfRequest);
+        const auto halfRecent = memory.TakeRecentRegions();
+        require(half->snapshot.tables.tables.at(0).keys == Records / 2u && sortedDisjoint(halfRecent) && holds(halfRecent, heap, Bytes / 2u, original.data()), "supply over pages: " + arm + ": the first half of the table was not read into pages");
+        const auto before = AgcDriver::ShaderMemory::Supplies();
+        const auto whole = memory.Capture(wholeRequest);
+        const auto supplied = since(before);
+        const auto wholeRecent = memory.TakeRecentRegions();
+        const auto both = memory.Regions();
+        require(whole->snapshot.tables == expected, "supply over pages: " + arm + ": the reused table differs from the snapshot it reuses");
+        require(sortedDisjoint(wholeRecent) && holds(wholeRecent, heap, Bytes, original.data()) && sortedDisjoint(both) && holds(both, heap, Bytes, original.data()), "supply over pages: " + arm + ": the regions do not hold every table word exactly once");
+        const bool shared = switched && !verify;
+        require(supplied.shared == (shared ? Words : 0u) && supplied.copied == (shared ? 0u : Words) && supplied.spilled == 0u, "supply over pages: " + arm + ": " + std::to_string(supplied.shared) + " words shared and " + std::to_string(supplied.copied) + " copied for the reused table");
+        require(supplied.sharedOverPages == (shared ? 1u : 0u) && supplied.pageWordsMoved == (shared ? Words / 2u : 0u), "supply over pages: " + arm + ": " + std::to_string(supplied.pageWordsMoved) + " read words of the first half moved to the shared block");
+        require(supplied.verified == (switched && verify ? 1u : 0u) && supplied.mismatches == 0u && supplied.refusedWordwise == 0u && supplied.refusedKept == 0u && supplied.refusedDiffering == 0u, "supply over pages: " + arm + ": unexpected verification or refusal counts");
+        const auto again = memory.Capture(halfRequest);
+        const auto all = memory.Regions();
+        require(again->snapshot.tables.tables.at(0).keys == Records / 2u && sortedDisjoint(all) && holds(all, heap, Bytes, original.data()), "supply over pages: " + arm + ": a read over the shared block reported table words twice or changed them");
+        Switches::Assign(RuntimeSwitch::ShareSuppliedWords, false);
+        return true;
+    };
+    if (!run(false) || !run(true)) {
+        std::cout << "Supply over fetched pages skipped: the table is not write-watched here\n";
+        return 77;
+    }
+    std::cout << "A reused table supplied over pages the capture already fetched is " << (verify ? "copied and verified" : "shared") << " under APS5_SHARE_SUPPLIED_WORDS\n";
+    return 0;
+}
+
+int verifySuppliedStamp() {
+    using namespace ShaderRecompiler;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+    constexpr std::uint32_t Records = 4096;
+    constexpr std::size_t Bytes = Records * 32u;
+    constexpr std::size_t Changed = 7;
+    alignas(4096) static TableGuest guest;
+    const auto run = [&](bool stamp, bool check) {
+        const std::string arm = std::string(stamp ? "stamp checked" : "stamp unchecked") + (check ? ", reuse checked" : "");
+        auto* heap = AllocateWatchedTable(Bytes);
+        for (std::uint32_t record = 0; record < Records; record++) {
+            const auto words = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x100000000ull + (record % 1024u) * 256ull)), TableFormat8888UNorm, TableType2D, 1u + record % 5u);
+            std::copy(words.begin(), words.end(), heap + static_cast<std::size_t>(record) * 8u);
+        }
+        if (AgcDriver::GuestMemory::CollectWrites(reinterpret_cast<std::uintptr_t>(heap), Bytes) == 0) return false;
+        FillTableSrt(guest, heap, 32u, Records);
+        const auto userData = TableUserData(guest);
+        const auto request = TableRequest(TableWholeCode, userData);
+        Switches::Assign(RuntimeSwitch::StampSuppliedWords, stamp);
+        Switches::Assign(RuntimeSwitch::CheckSuppliedWords, check);
+        ImageTableSnapshot original;
+        {
+            AgcDriver::ShaderMemory warm({});
+            original = warm.Capture(request)->snapshot.tables;
+        }
+        AgcDriver::ShaderMemory held({});
+        require(held.Capture(request)->snapshot.tables == original && held.SuppliedBlocks().size() == 1u, "supplied stamp: " + arm + ": the reused table was not shared with the capture");
+        const auto changed = TableT(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x180000000ull)), TableFormat8888UNorm, TableType2D, 7u);
+        std::copy(changed.begin(), changed.end(), heap + Changed * 8u);
+        const auto before = AgcDriver::ShaderMemory::Supplies();
+        static_cast<void>(held.Capture(request));
+        ImageTableSnapshot current;
+        std::thread([&] {
+            AgcDriver::ShaderMemory fresh({});
+            current = fresh.Capture(request)->snapshot.tables;
+        }).join();
+        AgcDriver::ShaderMemory later({});
+        const auto reused = later.Capture(request)->snapshot.tables;
+        const auto after = AgcDriver::ShaderMemory::Supplies();
+        require(!(current == original), "supplied stamp: " + arm + ": the changed record did not change the table snapshot");
+        require(after.stampsOverStale - before.stampsOverStale == (stamp ? 1u : 0u) && after.stampsRefused - before.stampsRefused == (stamp ? 1u : 0u), "supplied stamp: " + arm + ": " + std::to_string(after.stampsOverStale - before.stampsOverStale) + " stamps asked over the held stale table, " + std::to_string(after.stampsRefused - before.stampsRefused) + " refused");
+        require(after.stale - before.stale == (check && !stamp ? 1u : 0u), "supplied stamp: " + arm + ": " + std::to_string(after.stale - before.stale) + " stale reuses refused");
+        if (stamp || check) require(reused == current, "supplied stamp: " + arm + ": a capture after the change reused the words an earlier capture held");
+        Switches::Assign(RuntimeSwitch::StampSuppliedWords, false);
+        Switches::Assign(RuntimeSwitch::CheckSuppliedWords, false);
+        return true;
+    };
+    if (!run(false, false) || !run(true, false) || !run(false, true)) {
+        std::cout << "Supplied stamp skipped: the table is not write-watched here\n";
+        return 77;
+    }
+    std::cout << "A write stamp asked over a held reused table that changed is refused under APS5_STAMP_SUPPLIED_WORDS, and the stale reuse is refused under APS5_CHECK_SUPPLIED_WORDS\n";
+    return 0;
+}
+
 void verifyTableStampRace() {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Records = 4096;
@@ -6170,6 +6310,11 @@ void verifyImageTables() {
     const auto typedFault = typedMap[Abi::TableHeader(0) + Abi::TableFault];
     require((typedFault & Abi::PoisonFlag) != 0u && typed.result->imageTablePoison.at(typedFault & ~Abi::PoisonFlag).reason == static_cast<std::uint32_t>(Abi::PoisonReason::NotBuffer), "image tables: a typed table V# was not a whole-table fault");
     FillTableSrt(guest, heap.data(), 32u, 4u);
+
+    const std::array<std::uint32_t, 2> nullUserData{};
+    const auto rootless = CompileTable(TableRequest(TableWholeCode, nullUserData));
+    const auto rootlessFault = TableMap(*rootless.result)[Abi::TableHeader(0) + Abi::TableFault];
+    require(rootless.capture->snapshot.nullRootReads != 0u && rootless.result->poisonedSrtReads >= rootless.capture->snapshot.nullRootReads && (rootlessFault & Abi::PoisonFlag) != 0u && rootless.result->imageTablePoison.at(rootlessFault & ~Abi::PoisonFlag).reason == static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped), "image tables: a table V# read through a null user-data pointer was not an Unmapped whole-table fault");
 }
 
 void verifyImageTableKeyUnion() {
@@ -8403,6 +8548,27 @@ void verifyBindlessHeapLowering() {
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
     require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
 
+    const bool deferLegacyDiagnostics = std::getenv("APS5_DEFER_UNBOUND_BINDLESS_TABLES") != nullptr &&
+        std::getenv("APS5_NO_UNBOUND_TABLE_SKIP") == nullptr && std::getenv("APS5_VERIFY_TABLE_RESOLUTION") == nullptr;
+    require(bindless.result->imageTablePoison.empty() == deferLegacyDiagnostics, "bindless heap lowering: the unused legacy diagnostics were handled incorrectly");
+    require(bindless.result->imageTableRanges == bindless.capture->snapshot.tables.ranges &&
+            bindless.result->imageTableShader == bindless.capture->snapshot.tables.shader,
+            "bindless heap lowering: bypassing legacy diagnostics dropped the captured table metadata");
+
+    bindlessRequest.context.memory = bindless.regions;
+    for (const auto reason : {ImageTableAbi::PoisonReason::Unmapped, ImageTableAbi::PoisonReason::Inactive}) {
+        auto changed = *bindless.capture;
+        auto& table = changed.snapshot.tables.tables.at(0);
+        auto codes = table.codes.Copy();
+        codes.at(0) = ImageTableAbi::PoisonCode(static_cast<std::uint32_t>(reason));
+        table.codes = SharedValues<std::uint32_t>(std::move(codes));
+        const auto fallback = Recompile(bindlessRequest, changed);
+        require(fallback && fallback->bindlessHeap, "bindless heap lowering: a volatile table changed the bindings");
+        require(std::ranges::any_of(fallback->imageTablePoison, [reason](const ImageTableEntryPoison& poison) {
+            return poison.reason == static_cast<std::uint32_t>(reason);
+        }), "bindless heap lowering: a volatile fault was lost to dispatch cache admission");
+    }
+
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
     require(disabled.result && !disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: disabled target used the bindless heap");
@@ -8524,6 +8690,73 @@ void verifyBindlessHeapLowering() {
         refusal = error.what();
     }
     require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+}
+
+void verifyBindlessLayoutGuard() {
+    using namespace ShaderRecompiler;
+    using AgcDriver::Graphics::RuntimeSwitch;
+    namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+    require(std::getenv("APS5_DEFER_UNBOUND_BINDLESS_TABLES") != nullptr, "bindless layout guard: the test needs APS5_DEFER_UNBOUND_BINDLESS_TABLES=1");
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    const auto userData = TableUserData(guest);
+    const auto compile = [&](std::uint32_t stride, std::uint32_t records, bool bindless, bool layout) {
+        FillTableSrt(guest, heap.data(), stride, records);
+        auto request = TableRequest(TableWholeCode, userData);
+        request.target.bindlessImages = bindless;
+        Switches::Assign(RuntimeSwitch::BindlessLayoutColumns, layout);
+        auto compiled = CompileTable(request);
+        Switches::Assign(RuntimeSwitch::BindlessLayoutColumns, false);
+        return compiled;
+    };
+    const auto column = [](const TableCompiled& compiled) -> const ImageTableColumnSnapshot& { return compiled.capture->snapshot.tables.tables.at(0); };
+    const auto shape = [](const ImageTableColumnSnapshot& table) {
+        std::vector<std::uint32_t> masks;
+        for (const auto code : table.codes) masks.push_back((code & ImageTableAbi::PoisonFlag) != 0u ? code : table.words.at(code).availableDwordMask);
+        return masks;
+    };
+    const auto guard = [](const TableCompiled& compiled) {
+        const auto& plan = *compiled.capture->plan;
+        return ResourceMaterializer::CanDeferBindlessTableResolution(plan.info, plan.stage, compiled.capture->snapshot);
+    };
+    const auto entryReasons = [](const RecompileResult& result) {
+        std::vector<std::uint32_t> list;
+        for (std::size_t index = ImageTableAbi::FirstEntryPoison; index < result.imageTablePoison.size(); ++index) list.push_back(result.imageTablePoison[index].reason);
+        return list;
+    };
+    const auto outsideSnapshot = static_cast<std::uint32_t>(ImageTableAbi::PoisonReason::OutsideSnapshot);
+    constexpr std::size_t TableBytes = 4u * 32u;
+
+    const auto words = compile(32u, 4u, true, false);
+    const auto layout = compile(32u, 4u, true, true);
+    require(!column(words).layoutOnly && column(layout).layoutOnly, "bindless layout guard: APS5_BINDLESS_LAYOUT_COLUMNS did not decide which capture keeps only the layout of the bindless column");
+    require(TableCovered(words.regions, heap.data(), TableBytes) && !TableTouched(layout.regions, heap.data(), TableBytes), "bindless layout guard: the layout-only capture holds record words, or the word capture misses some");
+    require(shape(column(layout)) == shape(column(words)) && column(layout).keys == column(words).keys && column(layout).fault == column(words).fault && column(layout).readRanges == column(words).readRanges && layout.capture->snapshot.tables.ranges == words.capture->snapshot.tables.ranges, "bindless layout guard: the layout differs from the one the words give");
+    require(guard(words) && guard(layout), "bindless layout guard: a readable bindless column did not pass the deferral guard on its words and on its layout");
+    require(words.result->imageTablePoison.empty() && layout.result->imageTablePoison.empty() && layout.result->bindlessTables == words.result->bindlessTables && layout.result->imageTableRanges == words.result->imageTableRanges && layout.result->imageTableReadRanges == words.result->imageTableReadRanges, "bindless layout guard: deferring the layout-only column changed the registration or the table ranges");
+    require(layout.result->variantId == words.result->variantId && layout.key == words.key && layout.result->spirv == words.result->spirv, "bindless layout guard: keeping only the layout changed the variant, its disk key or its SPIR-V");
+    const auto& plan = *layout.capture->plan;
+    require(ResourceMaterializer::LayoutColumnsBindless(plan.info, plan.stage, layout.capture->snapshot, true) && !ResourceMaterializer::LayoutColumnsBindless(plan.info, plan.stage, layout.capture->snapshot, false) && ResourceMaterializer::LayoutColumnsBindless(plan.info, plan.stage, words.capture->snapshot, false), "bindless layout guard: a layout-only column was accepted for a variant that does not read it through the bindless heap");
+
+    const auto beforeAgain = ResourceMaterializer::TableReuse();
+    const auto again = compile(32u, 4u, true, true);
+    const auto afterAgain = ResourceMaterializer::TableReuse();
+    require(afterAgain.layoutShared == beforeAgain.layoutShared + 1u && afterAgain.wordsRead == beforeAgain.wordsRead && !TableTouched(again.regions, heap.data(), TableBytes) && again.result->bindlessTables == words.result->bindlessTables, "bindless layout guard: a second capture of the unchanged column did not reuse its layout without reading it");
+
+    const auto cutWords = compile(0u, 100u, true, false);
+    const auto cutLayout = compile(0u, 100u, true, true);
+    require(column(cutLayout).layoutOnly && column(cutWords).keys == 4u && shape(column(cutLayout)) == shape(column(cutWords)), "bindless layout guard: a column whose last record the buffer cuts gave another layout");
+    require(!guard(cutWords) && !guard(cutLayout), "bindless layout guard: a record cut by the end of its buffer passed the deferral guard");
+    require(entryReasons(*cutLayout.result) == std::vector<std::uint32_t>{outsideSnapshot} && std::ranges::count(entryReasons(*cutWords.result), outsideSnapshot) == 1 && cutLayout.result->imageTableFaults != 0u && cutLayout.result->bindlessTables == cutWords.result->bindlessTables, "bindless layout guard: the table resolution of a refused layout-only column did not report the cut record as its words do, or reported a decode poison, or registered other records");
+
+    const auto plain = compile(32u, 4u, false, true);
+    require(!column(plain).layoutOnly && TableCovered(plain.regions, heap.data(), TableBytes) && !plain.result->bindlessHeap, "bindless layout guard: a column read through table bindings kept only its layout");
 }
 
 void verifyBindlessTableFacts() {
@@ -9418,11 +9651,21 @@ void verifyDescriptorPhis() {
         return std::ranges::any_of(rawCapture->snapshot.images, [&](const DescriptorValue& value) { return value.dwords == words; });
     };
     require(rawCapture->snapshot.images.size() == 2u && holdsRaw(directImage) && holdsRaw(loadedImage), "descriptor Phi: the capture did not keep both the literal and loaded T#s");
-    for (const auto& source : rawCapture->plan->descriptorSources) {
+    for (std::size_t sourceIndex = 0; sourceIndex < rawCapture->plan->descriptorSources.size(); ++sourceIndex) {
+        const auto& source = rawCapture->plan->descriptorSources[sourceIndex];
         if (source.requiredBlocks.empty()) continue;
         for (std::uint32_t dword = 0; dword < source.dwordCount; ++dword) {
-            const auto* read = source.dwords[dword]->Resolve();
-            if (read->Opcode() == IrOpcode::LoadAddressU32) require(rawCapture->plan->memoryInfo.at(read->Flags<MemoryFlags>().index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+            if (!rawCapture->plan->compact.values.empty()) {
+                const auto& read = rawCapture->plan->compact.values[rawCapture->plan->compact.sourceDwords[sourceIndex * 8u + dword]];
+                if (read.opcode == IrOpcode::LoadAddressU32) {
+                    MemoryFlags flags{};
+                    std::memcpy(&flags, &read.flags, sizeof(flags));
+                    require(rawCapture->plan->memoryInfo.at(flags.index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+                }
+            } else {
+                const auto* read = source.dwords[dword]->Resolve();
+                if (read->Opcode() == IrOpcode::LoadAddressU32) require(rawCapture->plan->memoryInfo.at(read->Flags<MemoryFlags>().index).planningOnly, "descriptor Phi: a copied descriptor read remains a GPU memory access");
+            }
         }
     }
     require(!Recompile(rawRequest).spirv.empty(), "descriptor Phi: a scalar-address-loaded T# merged with a literal did not recompile");
@@ -13979,10 +14222,23 @@ void verifyGuardedDirectRoot() {
     AgcDriver::ShaderMemory validMemory({});
     const auto valid = validMemory.Capture(branch.request);
     require(valid->snapshot.srtPoison.empty(), "guarded direct root: a mapped direct pointer was poisoned");
-    const auto read = std::find_if(valid->plan->srtReads.begin(), valid->plan->srtReads.end(), [](const auto& candidate) { return candidate.value->template Flags<MemoryFlags>().pc == 0x2cu; });
-    require(read != valid->plan->srtReads.end(), "guarded direct root: the scalar read was not planned");
-    require(!Detail::LoadedFromMemory(*read->value->Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
-    require(valid->snapshot.flattenedSrt.at(read->flatOffset) == payload, "guarded direct root: the mapped scalar read has the wrong word");
+    std::size_t readSlot = valid->plan->srtReads.size();
+    for (std::size_t slot = 0; slot < valid->plan->srtReads.size(); ++slot) {
+        if (!valid->plan->compact.values.empty()) {
+            const Detail::CompactNode node(*valid->plan, valid->plan->compact.srtReads[slot]);
+            if (node.Flags<MemoryFlags>().pc == 0x2cu) {
+                readSlot = slot;
+                require(!Detail::LoadedFromMemoryNode(node.Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
+                break;
+            }
+        } else if (valid->plan->srtReads[slot].value->Flags<MemoryFlags>().pc == 0x2cu) {
+            readSlot = slot;
+            require(!Detail::LoadedFromMemory(*valid->plan->srtReads[slot].value->Argument(0)), "guarded direct root: the pointer was classified as loaded from memory");
+            break;
+        }
+    }
+    require(readSlot < valid->plan->srtReads.size(), "guarded direct root: the scalar read was not planned");
+    require(valid->snapshot.flattenedSrt.at(valid->plan->srtReads[readSlot].flatOffset) == payload, "guarded direct root: the mapped scalar read has the wrong word");
     const auto validRegions = validMemory.Regions();
     branch.request.context.memory = validRegions;
     const auto validResult = Recompile(branch.request, *valid);
@@ -14022,7 +14278,24 @@ void verifyGuardedDirectRoot() {
         require(decodedPlan.controlFlow[block].flatSlots == valid->plan->controlFlow[block].flatSlots, "guarded direct root: cached control flow lost its flat slots");
     }
     IrResourcePlan decodedIrPlan;
-    require(ShaderDiskCache::DecodePlan(encodedPlan, decodedIrPlan), "guarded direct root: cannot decode the IR control plan");
+    {
+        const char* previous = std::getenv("APS5_VERIFY_SRT_COMPACT");
+        const std::string saved = previous != nullptr ? previous : std::string{};
+        const bool hadPrevious = previous != nullptr;
+#ifdef _WIN32
+        _putenv_s("APS5_VERIFY_SRT_COMPACT", "1");
+#else
+        setenv("APS5_VERIFY_SRT_COMPACT", "1", 1);
+#endif
+        const bool decodedIr = ShaderDiskCache::DecodePlan(encodedPlan, decodedIrPlan);
+#ifdef _WIN32
+        _putenv_s("APS5_VERIFY_SRT_COMPACT", hadPrevious ? saved.c_str() : "");
+#else
+        if (hadPrevious) setenv("APS5_VERIFY_SRT_COMPACT", saved.c_str(), 1);
+        else unsetenv("APS5_VERIFY_SRT_COMPACT");
+#endif
+        require(decodedIr, "guarded direct root: cannot decode the IR control plan");
+    }
     decodedIrPlan.compact = {};
     struct ReadContext {
         std::uint64_t root;
@@ -14126,7 +14399,10 @@ void verifyGuardedNullPointers() {
         0xe0701000u, 0x80010102u, 0xbf810000u};
     const std::vector<std::uint32_t> descriptorCode{0xf4040280u, 0xfa000018u, 0xbf8cc07fu, 0xf4080105u, 0xfa000000u, 0xbf8cc07fu, 0x34040082u, 0xe0701000u,
         0x80010002u, 0xbf810000u};
-    const auto slotPc = [](const IrResourcePlan& plan, std::uint32_t slot) { return plan.srtReads.at(slot).value->Flags<MemoryFlags>().pc; };
+    const auto slotPc = [](const IrResourcePlan& plan, std::uint32_t slot) {
+        if (!plan.compact.values.empty()) return Detail::CompactNode(plan, plan.compact.srtReads.at(slot)).Flags<MemoryFlags>().pc;
+        return plan.srtReads.at(slot).value->Flags<MemoryFlags>().pc;
+    };
     const auto faultBinding = [](const RecompileResult& result) {
         return std::any_of(result.bindings.begin(), result.bindings.end(), [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::FaultBuffer; });
     };
@@ -16189,6 +16465,11 @@ int main(int argc, char** argv) {
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--bindless-layout-guard") {
+            verifyBindlessLayoutGuard();
+            std::cout << "A bindless column kept as its layout passes or fails the deferral guard as its words do, keeps the registration, variant and SPIR-V, and is reused without reading its records\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bindless-facts") {
             verifyBindlessTableFacts();
             std::cout << "Bindless table registrations built from cached column facts equal the key walk for every layout, and the cache reuses, aliases and rebuilds facts as the blocks say\n";
@@ -16218,6 +16499,12 @@ int main(int argc, char** argv) {
             verifyNestedParentScanBudget();
             std::cout << "Nested parent records are charged once per scan, other heaps still share the budget\n";
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--supply-over-pages") {
+            return verifySupplyOverFetchedPages();
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--supplied-stamp") {
+            return verifySuppliedStamp();
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-snapshot-reuse") {
             verifyTableSnapshotReuse();

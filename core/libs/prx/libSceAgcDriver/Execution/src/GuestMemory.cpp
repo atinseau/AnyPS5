@@ -126,6 +126,10 @@ struct WriteSubscription {
     };
     std::vector<Bump> bumps;
     std::uint64_t overflowedAt = 0;
+    bool deduplicated = false;
+    std::vector<std::uint64_t> latest;
+    std::vector<std::uint64_t> latestLookup;
+    std::uint64_t trimmed = 0;
 };
 
 namespace {
@@ -169,9 +173,12 @@ bool brokenSource(WriteBumpSource source) {
 
 std::atomic<WriteNoticeListener> noticeListener{nullptr};
 
-void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+std::size_t blockPosition(const WriteSubscription& subscription, std::uint64_t block) {
+    return static_cast<std::size_t>(std::lower_bound(subscription.blocks.begin(), subscription.blocks.end(), block) - subscription.blocks.begin());
+}
+
+void bumpIndex(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
     if (bytes == 0) return;
-    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
     auto& index = Index();
     if (index.live.load(std::memory_order_acquire) == 0 || brokenSource(source)) return;
     static const bool timed = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -187,7 +194,12 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
         const auto visit = [&](std::uint64_t block, const std::vector<WriteSubscription*>& subscribers) {
             for (auto* subscription : subscribers) {
                 const auto generation = subscription->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-                if (!subscription->bumps.empty() && subscription->bumps.back().block == block && subscription->bumps.back().lookup == lookup) subscription->bumps.back().generation = generation;
+                if (subscription->deduplicated) {
+                    const auto position = blockPosition(*subscription, block);
+                    const bool listed = std::max(subscription->latest[position], subscription->latestLookup[position]) > subscription->trimmed;
+                    (lookup ? subscription->latestLookup : subscription->latest)[position] = generation;
+                    if (!listed) subscription->bumps.push_back({generation, block, !lookup, lookup});
+                } else if (!subscription->bumps.empty() && subscription->bumps.back().block == block && subscription->bumps.back().lookup == lookup) subscription->bumps.back().generation = generation;
                 else if (subscription->bumps.size() < MaxRecordedBumps) subscription->bumps.push_back({generation, block, !lookup, lookup});
                 else if (subscription->overflowedAt == 0) {
                     subscription->overflowedAt = generation;
@@ -215,6 +227,12 @@ void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSour
     }
     if (overflowed != 0) index.overflows.fetch_add(overflowed, std::memory_order_relaxed);
     if (timed) index.lookupNanoseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), std::memory_order_relaxed);
+}
+
+void bumpSubscriptions(std::uint64_t address, std::uint64_t bytes, WriteBumpSource source) {
+    if (bytes == 0) return;
+    if (const auto listener = noticeListener.load(std::memory_order_acquire); listener != nullptr) listener(address, bytes, source);
+    bumpIndex(address, bytes, source);
 }
 
 void releaseSubscription(WriteSubscription* subscription) {
@@ -265,7 +283,14 @@ bool SubscriptionBumpsSince(const WriteSubscription& subscription, std::uint64_t
     auto& index = Index();
     std::lock_guard lock(index.mutex);
     if (subscription.overflowedAt != 0) return false;
+    require(!subscription.deduplicated || generation >= subscription.trimmed, "a deduplicated write subscription was asked for its bumps since a generation it already trimmed");
     for (const auto& bump : subscription.bumps) {
+        if (subscription.deduplicated) {
+            const auto position = blockPosition(subscription, bump.block);
+            if (subscription.latest[position] > generation) blocks.push_back(bump.block);
+            if (subscription.latestLookup[position] > generation) lookupBlocks.push_back(bump.block);
+            continue;
+        }
         if (bump.generation <= generation) continue;
         if (bump.plain) blocks.push_back(bump.block);
         if (bump.lookup) lookupBlocks.push_back(bump.block);
@@ -285,7 +310,24 @@ void TrimSubscriptionBumps(WriteSubscription& subscription, std::uint64_t genera
         subscription.bumps.clear();
         return;
     }
+    if (subscription.deduplicated) {
+        subscription.trimmed = std::max(subscription.trimmed, generation);
+        subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [&](const auto& bump) {
+            const auto position = blockPosition(subscription, bump.block);
+            return std::max(subscription.latest[position], subscription.latestLookup[position]) <= generation;
+        }), subscription.bumps.end());
+        return;
+    }
     subscription.bumps.erase(std::remove_if(subscription.bumps.begin(), subscription.bumps.end(), [generation](const auto& bump) { return bump.generation <= generation; }), subscription.bumps.end());
+}
+
+std::uint64_t RestartSubscription(WriteSubscription& subscription) {
+    auto& index = Index();
+    std::lock_guard lock(index.mutex);
+    subscription.bumps.clear();
+    subscription.overflowedAt = 0;
+    subscription.trimmed = subscription.generation.load(std::memory_order_acquire);
+    return subscription.trimmed;
 }
 
 void NoteGpuPending(std::uint64_t address, std::size_t bytes) {
@@ -2311,7 +2353,14 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
     StampRuns runs{tracker, StampKind::Cpu};
     pagesOf(&GuestArena::GuestArenaTakeUnreportedPages_nid_no_patch, [&](std::uintptr_t page) { stampWrittenRun(&runs, page, page + WritePageBytes); });
     const auto generation = tracker.generation.load(std::memory_order_relaxed);
-    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) { tracker.refused[tracker.blockOf(page)] = generation; });
+    auto bumped = std::numeric_limits<std::uint64_t>::max();
+    pagesOf(&GuestArena::GuestArenaComparedPages_nid_no_patch, [&](std::uintptr_t page) {
+        const auto block = tracker.blockOf(page);
+        tracker.refused[block] = generation;
+        if (block == bumped) return;
+        bumped = block;
+        bumpIndex(tracker.blockBegin(block), WriteBlockBytes, WriteBumpSource::Cpu);
+    });
 }
 #endif
 
@@ -2563,6 +2612,29 @@ std::uint64_t CollectWrites(std::uint64_t address, std::size_t bytes) {
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
 }
 
+void CollectWritesEach(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::vector<std::size_t>& incomplete) {
+    incomplete.clear();
+    auto& tracker = Tracker();
+    constexpr std::uint64_t page = 4096;
+    const bool shared = collectMemoEnabled() && HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() != 0;
+    const auto epoch = shared ? currentCollectEpoch() : 0;
+    const auto since = shared && sharedCollectWalks.load(std::memory_order_relaxed) ? HostThreadSlot<std::uint64_t, CollectSinceSlot>::Get() : 0;
+    std::uint64_t hits = 0;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto [address, bytes] = ranges[index];
+        if (shared && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address) {
+            const auto first = address & ~(page - 1);
+            const auto stop = (address + bytes + page - 1) & ~(page - 1);
+            if (stop > first && tracker.observedSince(first, stop, epoch, since, unwatchSerial.load(std::memory_order_acquire), GuestAllocations::GuestAllocationsGeneration_nid_postfix())) {
+                ++hits;
+                continue;
+            }
+        }
+        if (observe(address, static_cast<std::size_t>(bytes), true).status != Observation::Status::Complete) incomplete.push_back(index);
+    }
+    if (hits != 0) collectMemoHits.fetch_add(hits, std::memory_order_relaxed);
+}
+
 std::uint64_t CollectWritesUncached(std::uint64_t address, std::size_t bytes) {
     const auto observation = observe(address, bytes, false);
     return observation.status == Observation::Status::Complete ? observation.generation : 0;
@@ -2756,6 +2828,10 @@ void BumpCollectEpoch() {
 
 std::uint64_t ThreadCollectEpoch() {
     return collectMemoEnabled() ? HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get() : 0;
+}
+
+std::uint64_t NewestCollectEpoch() {
+    return nextCollectEpoch.load(std::memory_order_acquire);
 }
 
 std::uint64_t UnwatchSerial() {
@@ -3256,7 +3332,7 @@ bool Watched(std::uint64_t address, std::size_t bytes) {
     return tracker.watched && bytes != 0 && bytes <= std::numeric_limits<std::uint64_t>::max() - address && tracker.covers(address, bytes);
 }
 
-std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
+std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, bool deduplicated) {
     Pages().initialize();
     auto* subscription = new WriteSubscription;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> watched;
@@ -3270,6 +3346,11 @@ std::shared_ptr<WriteSubscription> SubscribeWrites(std::span<const std::pair<std
     }
     std::sort(subscription->blocks.begin(), subscription->blocks.end());
     subscription->blocks.erase(std::unique(subscription->blocks.begin(), subscription->blocks.end()), subscription->blocks.end());
+    if (deduplicated) {
+        subscription->deduplicated = true;
+        subscription->latest.assign(subscription->blocks.size(), 0);
+        subscription->latestLookup.assign(subscription->blocks.size(), 0);
+    }
     std::sort(watched.begin(), watched.end());
     for (const auto& range : watched) {
         auto& spans = subscription->spans;
@@ -3703,7 +3784,7 @@ namespace {
 // Per-thread GpuMutex wait accounting (APS5_PROFILE_DRAW): a queue worker tags its thread, other
 // threads (the presenter) report untagged.
 constexpr std::size_t GpuLockSiteCount = static_cast<std::size_t>(GpuLockSite::Count);
-constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try"};
+constexpr const char* GpuLockSiteNames[GpuLockSiteCount] = {"other", "dispatch", "indirect", "draw", "hook", "wait", "label", "flush", "present", "fill", "copy", "end", "try", "indirect-args", "cold-indirect", "lease-read", "draw-records"};
 
 // Hold-side holder matrix: nanoseconds held per (holder thread, site), added by EndHold. Column 0
 // is every untagged thread (the presenter, game threads); the queue workers take a column each on

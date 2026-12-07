@@ -109,12 +109,12 @@ std::filesystem::path DefaultPath() {
 
 std::string Describe(const Totals& totals) {
     char line[640];
-    std::snprintf(line, sizeof(line), "[pipeline-binaries] %llu made from stored binaries, %llu misses (%llu stored for another pipeline key), %llu fallbacks to a build; appended %llu (%.1f MiB), %llu not stored, %llu left to the pipeline cache, %llu write failures; pack %llu pipelines, %.1f MiB",
-                  static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.otherKeys), static_cast<unsigned long long>(totals.fallbacks), static_cast<unsigned long long>(totals.appended), mebibytes(totals.appendedBytes), static_cast<unsigned long long>(totals.unstored), static_cast<unsigned long long>(totals.cached), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.records), mebibytes(totals.packBytes));
+    std::snprintf(line, sizeof(line), "[pipeline-binaries] %llu made from stored binaries, %llu misses (%llu stored for another pipeline key), %llu fallbacks to a build; appended %llu (%.1f MiB), %llu not stored, %llu left to the pipeline cache, %llu write failures; pack %llu pipelines, %.1f MiB; %llu created through the Vulkan cache without compilation",
+                  static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.otherKeys), static_cast<unsigned long long>(totals.fallbacks), static_cast<unsigned long long>(totals.appended), mebibytes(totals.appendedBytes), static_cast<unsigned long long>(totals.unstored), static_cast<unsigned long long>(totals.cached), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.records), mebibytes(totals.packBytes), static_cast<unsigned long long>(totals.cacheHits));
     return line;
 }
 
-Store::Store(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, std::filesystem::path path) : device(device) {
+Store::Store(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, std::filesystem::path path, bool probePipelineCache) : device(device), probePipelineCache(probePipelineCache) {
     functions.createComputePipelines = resolve<PFN_vkCreateComputePipelines>(deviceProc, device, "vkCreateComputePipelines");
     functions.destroyPipeline = resolve<PFN_vkDestroyPipeline>(deviceProc, device, "vkDestroyPipeline");
     functions.getPipelineKey = resolve<PFN_vkGetPipelineKeyKHR>(deviceProc, device, "vkGetPipelineKeyKHR");
@@ -151,7 +151,7 @@ Store::~Store() {
     if (reporter.joinable()) reporter.join();
 }
 
-std::optional<VkPipeline> Store::CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity) {
+std::optional<VkPipeline> Store::CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity, VkPipelineCache cache, PipelineCacheSynchronization* synchronization) {
     VkPipelineCreateInfoKHR keyInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR};
     keyInfo.pNext = const_cast<VkComputePipelineCreateInfo*>(&info);
     VkPipelineBinaryKeyKHR vulkanKey{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
@@ -178,6 +178,20 @@ std::optional<VkPipeline> Store::CreateCompute(const VkComputePipelineCreateInfo
     if (!storing()) {
         counters.cached.fetch_add(1, std::memory_order_relaxed);
         return std::nullopt;
+    }
+    if (probePipelineCache && cache != VK_NULL_HANDLE) {
+        auto probe = info;
+        probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        const auto cacheLock = synchronization != nullptr ? synchronization->LockForPipelineUse() : PipelineCacheSynchronization::PipelineUseLock{};
+        const auto result = functions.createComputePipelines(device, cache, 1, &probe, nullptr, &pipeline);
+        if (result != VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+            Check(result, "vkCreateComputePipelines (probe pipeline cache)");
+            Require(pipeline != VK_NULL_HANDLE, "the Vulkan pipeline cache returned no compute pipeline");
+            counters.cached.fetch_add(1, std::memory_order_relaxed);
+            counters.cacheHits.fetch_add(1, std::memory_order_relaxed);
+            return pipeline;
+        }
     }
     return buildAndStore(info, identity, pipelineKey, replace);
 }
@@ -328,6 +342,7 @@ Totals Store::Snapshot() const {
     totals.fallbacks = counters.fallbacks.load(std::memory_order_relaxed);
     totals.unstored = counters.unstored.load(std::memory_order_relaxed);
     totals.cached = counters.cached.load(std::memory_order_relaxed);
+    totals.cacheHits = counters.cacheHits.load(std::memory_order_relaxed);
     totals.writeFailures = counters.writeFailures.load(std::memory_order_relaxed);
     totals.records = pack->Records();
     totals.packBytes = pack->Bytes();

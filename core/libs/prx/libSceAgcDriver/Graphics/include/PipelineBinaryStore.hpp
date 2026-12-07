@@ -12,6 +12,12 @@
 #include <string>
 #include <thread>
 
+namespace AgcDriver::Graphics {
+
+class PipelineCacheSynchronization;
+
+}
+
 namespace AgcDriver::Graphics::PipelineBinaries {
 
 inline constexpr char FileName[] = "pipeline-binaries.pack";
@@ -26,6 +32,7 @@ struct Totals {
     std::uint64_t fallbacks = 0;
     std::uint64_t unstored = 0;
     std::uint64_t cached = 0;
+    std::uint64_t cacheHits = 0;
     std::uint64_t writeFailures = 0;
     std::uint64_t records = 0;
     std::uint64_t packBytes = 0;
@@ -39,12 +46,12 @@ struct Totals {
 
 class Store {
 public:
-    Store(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, std::filesystem::path path);
+    Store(VkDevice device, PFN_vkGetDeviceProcAddr deviceProc, std::filesystem::path path, bool probePipelineCache);
     ~Store();
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
 
-    [[nodiscard]] std::optional<VkPipeline> CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity);
+    [[nodiscard]] std::optional<VkPipeline> CreateCompute(const VkComputePipelineCreateInfo& info, const Identity& identity, VkPipelineCache cache, PipelineCacheSynchronization* synchronization);
     [[nodiscard]] Totals Snapshot() const;
     [[nodiscard]] const std::filesystem::path& Path() const { return pack->Path(); }
 
@@ -67,6 +74,7 @@ private:
         std::atomic<std::uint64_t> fallbacks{0};
         std::atomic<std::uint64_t> unstored{0};
         std::atomic<std::uint64_t> cached{0};
+        std::atomic<std::uint64_t> cacheHits{0};
         std::atomic<std::uint64_t> writeFailures{0};
     };
 
@@ -77,6 +85,7 @@ private:
     void report();
 
     VkDevice device = VK_NULL_HANDLE;
+    bool probePipelineCache = false;
     Functions functions;
     Key globalKey;
     std::shared_ptr<Pack> pack;

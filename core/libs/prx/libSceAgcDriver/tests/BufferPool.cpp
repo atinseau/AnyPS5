@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "AllocationFailure.hpp"
@@ -1392,6 +1393,55 @@ void IdleReclaimPreservesImages() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty() && mock.frees == 2, "mixed pool cleanup leaked or freed an allocation twice");
 }
 
+void IdleRelease() {
+    mock = MockDevice{};
+    {
+        auto context = reclaimContext();
+        context.device = reinterpret_cast<VkDevice>(std::uintptr_t{107});
+        VkBuffer device;
+        VkBuffer host;
+        VkBuffer smallDevice;
+        VkBuffer slab;
+        VkBuffer warm;
+        { DeviceBuffer buffer(context, 2 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); device = buffer.Handle(); }
+        { Buffer buffer(context, 8 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT); host = buffer.Handle(); }
+        { Buffer buffer(context, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); smallDevice = buffer.Handle(); }
+        { Buffer buffer(context, 1024, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); slab = buffer.Handle(); }
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = 4 * MiB;
+        allocation.memoryTypeIndex = 0;
+        std::uint32_t type = 99;
+        const auto image = AllocateImageMemory(context, allocation, 1u, "idle release image", &type);
+        ReleaseImageMemory(context, image, allocation.allocationSize, type);
+        auto& pool = *context.bufferPool;
+        const auto first = Recorder::Presents();
+        const auto later = std::chrono::steady_clock::now() + std::chrono::hours(1);
+        Expect(pool.RetainedImages() == 1, "the idle release fixture did not retain its image memory");
+        Expect(pool.ReleaseIdle(first + 2, later) == 0, "an allocation unused for two presents was released");
+        Expect(pool.ReleaseIdle(first + 3, std::chrono::steady_clock::now()) == 0, "an allocation released within the idle time was released");
+        Recorder::CountPresent();
+        Recorder::CountPresent();
+        { DeviceBuffer buffer(context, 3 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); warm = buffer.Handle(); }
+        for (const auto buffer : {device, host, smallDevice, slab, warm}) Expect(mock.liveBuffers.contains(buffer), "a retained buffer was destroyed before it was idle");
+        const auto live = mock.liveBytes;
+        const auto released = pool.ReleaseIdle(first + 3, later);
+        Expect(released >= 14 * MiB && released == live - mock.liveBytes, "idle release did not free the idle device, host and image allocations");
+        for (const auto buffer : {device, host, smallDevice, slab}) Expect(!mock.liveBuffers.contains(buffer), "idle release kept an idle buffer");
+        for (const auto memory : {MemoryOf(device), MemoryOf(host), MemoryOf(smallDevice), image}) Expect(!mock.memoryBytes.contains(memory), "idle release kept the memory of an idle allocation");
+        Expect(mock.liveBuffers.contains(warm) && pool.RetainedImages() == 0 && pool.SlabBlocks() == 1, "idle release destroyed a buffer retained two presents ago or lost the slab block");
+        if (MemoryAccounting::Enabled()) {
+            const auto ledger = MemoryAccounting::Read(context.device);
+            Expect(ledger.complete && ledger.allocations.size() == 2, "idle release left freed memory in the ledger");
+        }
+        Expect(pool.ReleaseIdle(first + 4, later) == 0 && mock.liveBuffers.contains(warm), "an allocation retained two presents ago was released");
+        Recorder::CountPresent();
+        { DeviceBuffer buffer(context, 3 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT); Expect(buffer.Handle() == warm, "the retained device buffer was not reused"); }
+        Expect(pool.ReleaseIdle(first + 5, later) == 0 && mock.liveBuffers.contains(warm), "reuse did not restart the idle presents of a retained buffer");
+        Expect(pool.ReleaseIdle(first + 6, later) == 3 * MiB && !mock.liveBuffers.contains(warm), "a reused buffer was not released once idle");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "idle release leaked an allocation");
+}
+
 
 void MemoryAccountingChecks() {
     Expect(MemoryAccounting::Enabled(), "memory accounting is not enabled");
@@ -1654,6 +1704,7 @@ int main(int argc, char** argv) {
             MemoryAccountingChecks();
             MemoryAccountingBufferReuse();
             MemoryAccountingIdleReclaim();
+            IdleRelease();
             return failures == 0 ? 0 : 1;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--memory-accounting-budget-cap") {
@@ -1729,6 +1780,7 @@ int main(int argc, char** argv) {
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         AttachmentReclaim();
+        IdleRelease();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;

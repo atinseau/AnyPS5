@@ -33,6 +33,17 @@ namespace AgcDriver::Graphics {
 
 class Recorder;
 
+void NoteSplitFallback(SplitFallback reason, double wastedUs);
+
+struct SplitCommitTotals {
+    std::uint64_t prepared = 0;
+    std::uint64_t committed = 0;
+    std::uint64_t refusedAtCommit = 0;
+};
+
+SplitCommitTotals SplitCommitCounts();
+void NoteSplitPrepared();
+
 void FlushCachedTextures(VkDevice device);
 void ClearCachedTextures(VkDevice device);
 struct WriteIndexOutcomes {
@@ -90,6 +101,8 @@ bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std
 bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words);
 bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding);
 bool ShaderStoresThroughAddresses(const ShaderRecompiler::SharedSpirv& spirv);
+void NoteAddressStoreCode(const ShaderRecompiler::RecompileResult& result, std::span<const std::uint32_t> code);
+void ReportAddressStoreBounds();
 void LastRecordIndices(std::span<const void* const> logged, std::span<const void* const> objects, std::vector<std::size_t>& indices);
 
 // The cached storage image of a surface (render targets use it as their resident image); brought up
@@ -229,8 +242,9 @@ public:
     // then no other member may be used. `compute` and `snapshots` must outlive Complete(). An
     // address-based shader (BDA tables) builds entirely in Complete(): its lease acquisition
     // reconciles imports and refreshes mirrors, which needs the lock.
-    ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt);
+    ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots, bool deferred, std::uint64_t dispatchThreads = 0, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, bool splitCommit = true);
     void Complete();
+    static void CompleteDeferred(std::shared_ptr<ShaderResources>& resources);
     bool Completed() const { return completed; }
     ~ShaderResources();
     ShaderResources(const ShaderResources&) = delete;
@@ -304,7 +318,7 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0);
+    void MarkGpuWrites(Recorder& recorder, std::uint64_t program = 0, std::uint32_t token = 0, const ShaderRecompiler::RecompileResult* compiled = nullptr);
     void WatchSynchronousUse();
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
@@ -317,6 +331,7 @@ public:
     const void* MemoryOwner() const { return &guestMemory; }
     void CopyBacksAfterRun(std::shared_ptr<ShaderResources> self) { afterRunSelf = std::move(self); }
     void RunAccesses(std::vector<std::array<std::uint64_t, 3>>& out, bool dataWritten = true) const;
+    void MovedRunAccesses(const DrawBindings& bindings, std::vector<std::array<std::uint64_t, 3>>& out) const;
     bool HoldsLease() const { return guestMemory.HoldsLease(); }
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
@@ -470,7 +485,7 @@ public:
     // milliseconds (zero when not profiling), so the draw path can total them separately from
     // dispatches. bindingsMs covers the binding plan (stage A) and the image lookups (stage B);
     // prepareMs/completeMs are the two stages' totals.
-    enum class BuildPhase : std::size_t { Bindings, Precollect, Upload, Descriptors, StageA, Images, Bda, StageB, Count };
+    enum class BuildPhase : std::size_t { Bindings, Precollect, Upload, Descriptors, StageA, Images, Bda, ImageTables, StageB, Count };
     struct BuildTiming {
         double bindingsMs = 0;
         double uploadMs = 0;
@@ -656,6 +671,10 @@ private:
     void forgetDeferredInputs();
     void release() noexcept;
     void prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
+    void checkAddressBindings(std::span<const CompiledShader> shaders);
+    void prepareSplit(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
+    std::shared_ptr<ShaderResources> lockedRebuild() const;
+    std::vector<std::uint64_t> splitSignature() const;
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
     VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
     void noteReusable();
@@ -813,6 +832,7 @@ private:
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
     // notes (counted in MarkGpuWrites for the [buffers] line).
     std::size_t readOnlyBuffers = 0;
+    std::uint64_t reachDispatch = 0;
     std::chrono::steady_clock::time_point lastFullWalk = std::chrono::steady_clock::now();
     std::uint64_t walkImportGeneration = HostImportSetGeneration();
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writeOnlyRanges;
@@ -908,6 +928,9 @@ private:
     bool lockedBuild = false;
     // Stage A runs without the device lock (a deferred, non-address-based build).
     bool unlockedPrepare = false;
+    enum class SplitState : std::uint8_t { None, Prepared, Abandoned, Committed };
+    SplitState splitState = SplitState::None;
+    double splitPrepareUs = 0;
     bool completed = false;
     std::chrono::steady_clock::time_point phaseStart;
     std::string profiledShaders;

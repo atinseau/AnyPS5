@@ -179,6 +179,7 @@ void Driver::execute(Submission& submission) {
             if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::SetSubmission(0);
         }
     } historySubmission;
+    Graphics::Recorder::NoteQueueOrdered(submission.queue);
     auto* submissionTiming = includeTimingSubmission(submission, true);
     struct FlipHold {
         Driver& driver;
@@ -368,6 +369,7 @@ void Driver::execute(Submission& submission) {
             const auto value = DrawPipeline::Queue0().PendingLabel(awaited, awaitedBytes);
             if (value.has_value() && Pm4::WaitComparesValue(packet, *value)) {
                 ++waitOutcomes().fromRecorderSameQueue;
+                Graphics::Recorder::NoteQueueOrdered(submission.queue);
                 if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::NoteWait(Graphics::StoreHistory::WaitKind::PipelineLabel, submission.queue, 0, awaited, awaitedBytes, opcode == 0x93 && packet.size() > 5 ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4], *value, 0, opcode == 0x93 ? Graphics::StoreHistory::Wide : 0);
                 gateOpened() = true;
                 noteLabelPass(packet, submission.queue);
@@ -378,6 +380,7 @@ void Driver::execute(Submission& submission) {
             if (!DrawPipeline::Queue0().Overlaps(awaited, awaitedBytes) && Pm4::WaitSatisfiedUnchecked(packet) && !OwnStoreRejects(packet, awaited, awaitedBytes, submission.queue)) {
                 bumpWaitEpoch(awaited, awaitedBytes, storeOrderingSince(packet, awaited, awaitedBytes, submission.received, submission.queue));
                 ++waitOutcomes().atEntry;
+                Graphics::Recorder::NoteQueueOrdered(submission.queue);
                 if (Graphics::StoreHistory::Enabled()) Graphics::StoreHistory::NoteWait(Graphics::StoreHistory::WaitKind::Satisfied, submission.queue, 0xffffu, awaited, awaitedBytes, opcode == 0x93 && packet.size() > 5 ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4], Pm4::LoadLabel(awaited, awaitedBytes), 0, opcode == 0x93 ? Graphics::StoreHistory::Wide : 0);
                 gateOpened() = true;
                 noteLabelPass(packet, submission.queue);
@@ -430,6 +433,7 @@ void Driver::execute(Submission& submission) {
             if (pending.phases) {
                 pending.ms[PhaseEpilogue] = std::chrono::duration<double, std::milli>(now - pending.tailAt).count();
                 addDriverPhases(submission.queue != 0 ? OtherQueues : indirect ? Queue0Indirect : Queue0Direct, pending.ms, pending.hit, pending.validated);
+                if (submission.queue == 0) AddGpuModeDispatch(indirect, pending);
             }
             if (indirect) return;
             auto& row = packetProfile.dispatchOutcomes[static_cast<std::size_t>(pending.outcome)];
@@ -448,6 +452,7 @@ void Driver::execute(Submission& submission) {
                 ms[DrawRowSkipped] = std::chrono::duration<double, std::milli>(now - packetTimer.start).count();
             }
             addDrawPhases(ms, drawn && pending.phases, pending.captures);
+            if (submission.queue == 0) AddGpuModeDraw(pending.gpuMode, ms);
         };
         if (profilePackets) packetProfile.flushMs += std::chrono::duration<double, std::milli>(packetTimer.start - flushStart).count();
 
@@ -471,6 +476,7 @@ void Driver::execute(Submission& submission) {
         NoteWorkerPacket(submission.queue, submission.serial, cursor);
         if (header == RenderingWaitPacketHeader) {
             timed(&WorkerProfile::waitMs, [&] { submission.renderingWaits.at(cursor)->Wait(); });
+            Graphics::Recorder::NoteQueueOrdered(submission.queue);
         } else if (submission.flips.contains(cursor)) {
             if (opcode == 0x49) {
                 if (!wroteOnGpu) {

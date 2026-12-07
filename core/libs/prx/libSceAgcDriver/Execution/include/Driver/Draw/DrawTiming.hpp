@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DRAWTIMING_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DRAWTIMING_HPP
 
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/GpuModeEligibility.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,7 @@ struct PendingDrawPhases {
     std::uint64_t captures = 0;
     std::array<double, DrawDriverPhaseCount> ms{};
     std::chrono::steady_clock::time_point tailAt{};
+    GpuModeEvidence gpuMode;
 };
 
 struct DrawPhaseCounts {
@@ -33,6 +35,8 @@ struct DrawPhaseCounts {
 };
 
 DrawPhaseCounts CountedDrawPhases();
+
+void AddGpuModeDraw(const GpuModeEvidence& evidence, const std::array<double, DrawDriverPhaseCount>& ms);
 
 struct DrawPhaseTiming {
     bool profile;

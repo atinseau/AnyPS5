@@ -907,7 +907,6 @@ void importWindowKeepsJoinTests(const Context& context) {
         plain.WriteBack();
     };
     change(true);
-    static_cast<void>(build());
     bind(viewBegin);
     const auto* joined = ExistingHostImportFor(importing, viewBegin, viewBytes);
     Require(joined != nullptr && joined->joined && joined->base == base + 3 * piece && joined->bytes == 2 * piece, "a view across a window edge was not imported as one joined block");
@@ -917,6 +916,46 @@ void importWindowKeepsJoinTests(const Context& context) {
     }
     const auto* low = ExistingHostImportFor(importing, base, 2 * piece);
     Require(low != nullptr && low->base + low->bytes <= base + 3 * piece, "the range below a joined import was not imported beside it");
+    change(false);
+    SetHostImportWindow(0);
+    ::operator delete(block, std::align_val_t{window});
+}
+
+void retiredBlockImportJoinTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    constexpr std::size_t window = 4 * piece;
+    void* block = ::operator new(2 * window, std::align_val_t{window});
+    auto* guest = static_cast<std::uint8_t*>(block);
+    std::memset(guest, 0x33, 2 * window);
+    const auto base = reinterpret_cast<std::uintptr_t>(block);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    SetHostImportWindow(window);
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        for (std::size_t offset = 0; offset < 2 * window; offset += piece) {
+            if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, guest + offset, piece, true, false, true);
+            else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, guest + offset);
+        }
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        const auto* blockImport = ExistingHostImportFor(importing, base, window);
+        Require(blockImport != nullptr && !blockImport->joined && blockImport->base == base && blockImport->bytes == window, "the ranges of the first import window were not imported as one block");
+        GuestBufferMemory plain(importing);
+        plain.AddReadable(base + window - 16, 32);
+        plain.Upload(false);
+        plain.WriteBack();
+        Require(ExistingHostImportFor(importing, base, window) == nullptr, "the join across the window edge kept the block import below it");
+        leased.Upload(true);
+        Require(leased.CopiedBytes() == 0, "an address-based build copied the ranges whose block import a join retired before its upload");
+        const auto* rejoined = ExistingHostImportFor(importing, base, 2 * window);
+        Require(rejoined != nullptr && rejoined->joined, "the ranges whose block import a join retired before the upload were not joined again");
+        leased.WriteBack();
+    }
     change(false);
     SetHostImportWindow(0);
     ::operator delete(block, std::align_val_t{window});
@@ -2968,7 +3007,7 @@ void spaceReadAcrossImportsTests(const Context& context, const BdaTestAccess& ac
         Require(view.buffer != VK_NULL_HANDLE && view.range == 512 + adjustment, "a read-only V# across two imports has no descriptor");
         const auto* joined = HostImportFor(importing, boundary - 256, 512);
         if (joined != nullptr && joined->joined) {
-            Require(joined->base == first + piece && joined->bytes == 2 * piece && view.buffer == joined->buffer && view.offset + adjustment == HostImportOffset(*joined, boundary - 256), "a read-only V# across two imports is not bound in place at its offset in the joined import");
+            Require(joined->base <= first + piece && joined->base + joined->bytes >= boundary + piece && view.buffer == joined->buffer && view.offset + adjustment == HostImportOffset(*joined, boundary - 256), "a read-only V# across two imports is not bound in place at its offset in the joined import");
         } else {
             const auto bytes = access.bytes(view.buffer);
             Require(view.offset + adjustment + 512 <= bytes.size() && bytes[view.offset + adjustment] == std::byte{0x5a} && bytes[view.offset + adjustment + 256] == std::byte{0x6b}, "a read-only V# across two imports misses the bytes of either range");
@@ -6037,6 +6076,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     importJoinTests(context);
     importJoinLargeFirstTests(context);
     importWindowKeepsJoinTests(context);
+    retiredBlockImportJoinTests(context);
     importCoverageHintBudgetTests(context, access);
     failedImportJoinProbeBudgetTests(context, access);
     failedJoinWrittenViewTests(context, access);

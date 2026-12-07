@@ -7,8 +7,10 @@ configure_windows_unwind(agc_recorder_kept_bytes_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_recorder_kept_bytes_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_recorder_kept_bytes COMMAND agc_recorder_kept_bytes_tests)
+    add_test(NAME agc_recorder_kept_bytes_wide COMMAND agc_recorder_kept_bytes_tests wide)
+    set_tests_properties(agc_recorder_kept_bytes_wide PROPERTIES ENVIRONMENT "APS5_WIDE_KEPT_BYTES=1")
     if(WIN32)
-        set_tests_properties(agc_recorder_kept_bytes PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_kept_bytes agc_recorder_kept_bytes_wide PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -579,6 +579,120 @@ void traceDispatchResult(std::uint64_t seq, std::uint64_t program, const char* p
     std::fprintf(stderr, "%s\n", line.c_str());
 }
 
+enum HeldStep : std::size_t { HeldCaptureCheck, HeldLabels, HeldNoteWriters, HeldDeviceCall, HeldAfterDevice, HeldStepCount };
+constexpr std::array<const char*, HeldStepCount> HeldStepNames{"capture check", "labels", "note writers", "device call", "after device"};
+
+struct HeldLifetime {
+    std::atomic<std::uint64_t> holds{0};
+    std::atomic<std::uint64_t> heldNs{0};
+    std::atomic<std::uint64_t> partsNs{0};
+};
+
+HeldLifetime& heldLifetime() {
+    static HeldLifetime lifetime;
+    return lifetime;
+}
+
+struct HeldSplit {
+    std::array<std::uint64_t, 2> holds{};
+    std::array<double, 2> heldMs{};
+    std::array<double, 2> maxMs{};
+    std::array<double, HeldStepCount> stepMs{};
+    std::array<double, VulkanDevice::HeldPhaseCount> deviceMs{};
+    double deviceOtherMs = 0;
+    std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+};
+
+HeldSplit& threadHeldSplit() {
+    thread_local HeldSplit split;
+    return split;
+}
+
+class HeldTiming {
+public:
+    HeldTiming(bool on, bool indirect, std::uint32_t queue) : on(on), indirect(indirect), queue(queue) {
+        if (!on) return;
+        static_cast<void>(VulkanDevice::TakeThreadHeldPhases());
+        start = std::chrono::steady_clock::now();
+        lap = start;
+    }
+    HeldTiming(const HeldTiming&) = delete;
+    HeldTiming& operator=(const HeldTiming&) = delete;
+    ~HeldTiming() { End(); }
+    void Step(HeldStep step) {
+        if (!on) return;
+        const auto now = std::chrono::steady_clock::now();
+        stepMs[step] += std::chrono::duration<double, std::milli>(now - lap).count();
+        lap = now;
+    }
+    void End() {
+        if (!on || ended) return;
+        ended = true;
+        const auto now = std::chrono::steady_clock::now();
+        stepMs[HeldAfterDevice] += std::chrono::duration<double, std::milli>(now - lap).count();
+        const auto heldMs = std::chrono::duration<double, std::milli>(now - start).count();
+        const auto device = VulkanDevice::TakeThreadHeldPhases();
+        double deviceParts = 0;
+        for (std::size_t phase = 0; phase < device.size(); ++phase) {
+            if (phase != VulkanDevice::HeldHookWaits) deviceParts += device[phase];
+        }
+        auto& split = threadHeldSplit();
+        const std::size_t kind = indirect ? 1 : 0;
+        ++split.holds[kind];
+        split.heldMs[kind] += heldMs;
+        split.maxMs[kind] = std::max(split.maxMs[kind], heldMs);
+        double parts = 0;
+        for (std::size_t step = 0; step < HeldStepCount; ++step) {
+            if (step == HeldDeviceCall) continue;
+            split.stepMs[step] += stepMs[step];
+            parts += stepMs[step];
+        }
+        for (std::size_t phase = 0; phase < device.size(); ++phase) split.deviceMs[phase] += device[phase];
+        const auto deviceOther = std::max(0.0, stepMs[HeldDeviceCall] - deviceParts);
+        split.deviceOtherMs += deviceOther;
+        parts += deviceParts + deviceOther;
+        auto& lifetime = heldLifetime();
+        lifetime.holds.fetch_add(1, std::memory_order_relaxed);
+        lifetime.heldNs.fetch_add(static_cast<std::uint64_t>(heldMs * 1e6), std::memory_order_relaxed);
+        lifetime.partsNs.fetch_add(static_cast<std::uint64_t>(parts * 1e6), std::memory_order_relaxed);
+        if (now - split.lastReport < std::chrono::seconds(10)) return;
+        split.lastReport = now;
+        std::string report;
+        char text[96];
+        for (std::size_t step = 0; step < HeldStepCount; ++step) {
+            if (step == HeldDeviceCall) {
+                for (std::size_t phase = 0; phase < VulkanDevice::HeldHookWaits; ++phase) {
+                    std::snprintf(text, sizeof(text), " %s %.1f", VulkanDevice::HeldPhaseName(phase), split.deviceMs[phase]);
+                    report += text;
+                }
+                std::snprintf(text, sizeof(text), " device other %.1f", split.deviceOtherMs);
+                report += text;
+                continue;
+            }
+            std::snprintf(text, sizeof(text), " %s %.1f", HeldStepNames[step], split.stepMs[step]);
+            report += text;
+        }
+        AgcDriver::ProfilePrint_nid_no_patch("[lock-held] queue 0x%x (10 s, APS5_SHORT_GPU_LOCK): dispatch %llu holds %.1f ms (max %.1f), indirect %llu holds %.1f ms (max %.1f); held ms by sub-phase:%s; hook waits inside the device call %.1f\n", queue, static_cast<unsigned long long>(split.holds[0]), split.heldMs[0], split.maxMs[0], static_cast<unsigned long long>(split.holds[1]), split.heldMs[1], split.maxMs[1], report.c_str(), split.deviceMs[VulkanDevice::HeldHookWaits]);
+        const auto reported = split.lastReport;
+        split = {};
+        split.lastReport = reported;
+    }
+
+private:
+    bool on;
+    bool indirect;
+    std::uint32_t queue;
+    bool ended = false;
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point lap;
+    std::array<double, HeldStepCount> stepMs{};
+};
+
+}
+
+ShortLockHeldTotals ShortLockHeldCounts() {
+    const auto& lifetime = heldLifetime();
+    return {lifetime.holds.load(std::memory_order_relaxed), static_cast<double>(lifetime.heldNs.load(std::memory_order_relaxed)) / 1e6, static_cast<double>(lifetime.partsNs.load(std::memory_order_relaxed)) / 1e6};
 }
 
 bool Driver::capturedCurrent(std::span<const ShaderRecompiler::MemoryRegion> captured, const ShaderSnapshot& code, const PreparedShaderState::UserDataLink* linking) {
@@ -1007,14 +1121,21 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     } probeScope{probeThis};
     const bool noDispatchCache = noDispatchCacheEnv || probeThis;
     std::uint64_t key = 0xcbf29ce484222325ull;
+    std::uint64_t identity = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
+        key ^= value;
+        key *= 0x100000001b3ull;
+        identity ^= value;
+        identity *= 0x100000001b3ull;
+    };
+    const auto mixUser = [&](std::uint64_t value) {
         key ^= value;
         key *= 0x100000001b3ull;
     };
     mix(address);
     mix(packet[4] & 0x8000u);
     for (const auto threads : compute.partialThreads) mix(threads);
-    for (const auto word : userData) mix(word);
+    for (const auto word : userData) mixUser(word);
 
     static const bool keyHygiene = std::getenv("APS5_NO_DISPATCH_KEY_HYGIENE") == nullptr;
     if (keyHygiene) {
@@ -1081,6 +1202,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     mix(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    const bool relocating = !noDispatchCache && !stampValidate() && dispatchRelocationEnabled();
+    if (relocating && !fromAhead) relocateDispatchEntry(identity, key, userData);
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -1198,6 +1321,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
             timing.Mark("capture_resources");
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+            Graphics::NoteAddressStoreCode(*compiledResult, invocation.Request().shader.code);
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
             if (profile && compiledResult->cacheHit) cacheHits.fetch_add(1, std::memory_order_relaxed);
@@ -1236,7 +1360,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
         if (profile && capture != nullptr && DiffGiantSnapshot(address, compiledResult->spirv.size(), capture->snapshot)) phaseLap = lap = std::chrono::steady_clock::now();
-        if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, relocating ? identity : 0, userData);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
@@ -1246,6 +1370,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         parked = ResolvedDispatch{};
         parked.address = address;
         parked.key = key;
+        parked.identity = relocating ? identity : 0;
+        parked.userData = userData;
         parked.indirectArguments = indirectArguments;
         parked.forgetAtCapture = forgetAtCapture;
         std::copy_n(packet.begin(), std::min(packet.size(), parked.packet.size()), parked.packet.begin());
@@ -1285,6 +1411,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         std::array<std::uint32_t, 3> counts{};
         if (localDevice->CheckColdIndirectArguments(indirectArguments, counts) == VulkanDevice::ColdIndirectResult::Empty) {
             noteColdIndirectSkip(address, compiledResult->spirv.size(), indirectArguments, counts);
+            try { prebuildSkippedDispatch(localDevice, compiledResult, address); } catch (const std::exception&) {}
             auto& resolved = resolvedAhead();
             resolved.erase(currentPacketOffset());
             if (resolved.empty()) gateOpened() = true;
@@ -1498,7 +1625,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             }
         }
     }
-    bool captureChecked = fromAhead;
+    static const bool groupAheadKeepsCommitting = std::getenv("APS5_GROUP_AHEAD_KEEP_COMMITTING") != nullptr;
+    bool captureChecked = fromAhead && !groupAheadKeepsCommitting;
 
     for (;;) {
 
@@ -1529,24 +1657,29 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         GuestMemory::TagGpuLockSite(indirectArguments != 0 ? GuestMemory::GpuLockSite::Indirect : GuestMemory::GpuLockSite::Dispatch);
         std::unique_lock gpuLock(GuestMemory::GpuMutex());
         phaseTiming.Phase(PhaseLockWait);
+        HeldTiming held(profile && Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ShortGpuLock), indirectArguments != 0, submission.queue);
         if (!captureChecked) {
             captureChecked = true;
             runCaptureCheckHook();
             if (capturedMemoryChanged(captured, snapshots, captureLinking)) {
+                held.End();
                 gpuLock.unlock();
                 const RecaptureScope recapture;
                 dispatch(queue, packet, submission, indirectArguments);
                 return;
             }
         }
+        held.Step(HeldCaptureCheck);
 
         recordLabelsForPacket(localDevice.get(), submission.queue);
         phaseTiming.Phase(PhaseLabels);
+        held.Step(HeldLabels);
         if (noteWrites && writerKeyedEvidence() && !writersNoted) {
             noteWrittenBuffers(address, submission.queue, compiled);
             writersNoted = true;
         }
         phaseTiming.Phase(PhaseNoteWriters);
+        held.Step(HeldNoteWriters);
         auto* const keysRecorder = filledKeys ? Graphics::Recorder::Active() : nullptr;
         const auto keysNoteBefore = keysRecorder != nullptr ? keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes) : 0;
         try {
@@ -1567,8 +1700,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 localDevice->Dispatch(compiled, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() ? nullptr : (attachTo != nullptr ? &builtRecipe : nullptr), htileClearCompletion, registeredViews, borderColorTable);
             }
         } catch (const std::exception& error) {
+            held.Step(HeldDeviceCall);
+            held.End();
             if (rethrow(error)) return;
         }
+        held.Step(HeldDeviceCall);
         if (keysRecorder != nullptr && keysRecorder == Graphics::Recorder::Active()) {
             const auto note = keysRecorder->LastWriteNote(keysFill->base, keysFill->bytes);
             if (note != 0 && note != keysNoteBefore) Graphics::NoteKeysFillOnGpu(keysFill->base, keysFill->bytes, *filledKeys);
@@ -1598,6 +1734,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         pending.validated = validated;
         pending.ms = phaseMs;
         pending.tailAt = phaseLap;
+        pending.gpuMode = {};
+        if (capture != nullptr) pending.gpuMode.Note(capture->plan.get());
     }
     if (profile && dispatches.fetch_add(1, std::memory_order_relaxed) % 100 == 99) {
         std::uint64_t hits = 0;

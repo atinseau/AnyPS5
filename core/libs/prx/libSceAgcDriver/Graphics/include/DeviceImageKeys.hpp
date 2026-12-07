@@ -65,6 +65,7 @@ private:
 struct DeviceImageMiss {
     DeviceImageKeys::Key key{};
     std::uint32_t pc = 0;
+    std::uint64_t batch = 0;
 };
 
 struct DeviceImageRing {

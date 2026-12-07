@@ -347,6 +347,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::ForeignArtifactContent
             ShaderDiskCache::ParseVariantKey
             ShaderDiskCache::ReadForeignEntry
+            ShaderDiskCache::ReleaseMappedAfterPipeline
             ShaderDiskCache::SourceVersion
             SrgbDecodeBit
             SrgbUnormFormat

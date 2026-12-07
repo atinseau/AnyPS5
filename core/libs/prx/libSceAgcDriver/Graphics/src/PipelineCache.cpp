@@ -148,6 +148,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     Check(result, "vkCreatePipelineCache");
     try {
         if (loadFromFile) seedFromSibling();
+        loadedFromFile = loadedBytes > sizeof(VkPipelineCacheHeaderVersionOne) || !seededFrom.empty();
         if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);

@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Cross-queue reach syncs](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp) (`APS5_CROSS_QUEUE_REACH`) - opt-in. The flush hook passes a read made for a packet when every pending write over it is the address-store reach of another queue's dispatch or draw recorded after the reading queue's last ordering point. That point moves when the queue starts executing a submission, not when the title submitted it, so a writer recorded in between is still waited for. Only reach notes are passed: a plain write note of another queue still syncs. A reach records its queue and ordering stamp only while the switch is set or `APS5_PROFILE_DRAW` profiles, so reach noted earlier is waited for. Read sites whose bytes feed copies kept past the read (texture, buffer upload, vertex and index buffers, mirror refresh, draw cache) are left out, and so are game threads, the presenter and completion actions. It closes when a PPSA38500 run with `APS5_AB` toggling the switch shows no rendering difference and the `[crossqueue]` and `[hooksync]` lines decide whether it becomes the default.

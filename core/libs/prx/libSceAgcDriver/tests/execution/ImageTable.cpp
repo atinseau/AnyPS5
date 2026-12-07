@@ -15,6 +15,9 @@
 #include "Recompiler.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "Optimization/RequestMemoryView.hpp"
+#include "Optimization/ResourceProgram.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "VulkanTestDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
@@ -692,7 +695,14 @@ std::vector<std::array<std::uint32_t, 4>> SamplerWords(const std::vector<std::ui
     return result;
 }
 
-Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> span, const void* root, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize) {
+ShaderRecompiler::RecompileResult RecompileThroughCapture(const ShaderRecompiler::RecompileRequest& request, std::span<const ShaderRecompiler::MemoryRegion> memory) {
+    ShaderRecompiler::RequestMemoryView view(memory);
+    auto runtime = view.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    runtime.layoutColumns = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::BindlessLayoutColumns);
+    return *ShaderRecompiler::Recompile(request, *ShaderRecompiler::CaptureResources(request, runtime));
+}
+
+Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> span, const void* root, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize, bool captured = false) {
     const auto rootAddress = reinterpret_cast<std::uintptr_t>(root);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(rootAddress), static_cast<std::uint32_t>(rootAddress >> 32u)};
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
@@ -703,7 +713,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         device.Target(),
         {0, 0, 0, 128}
     };
-    const auto result = ShaderRecompiler::Recompile(request);
+    const auto result = captured ? RecompileThroughCapture(request, memory) : ShaderRecompiler::Recompile(request);
     Outcome outcome;
     outcome.variantId = result.PipelineVariantId();
     outcome.artifactId = result.variantId;
@@ -777,7 +787,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
 }
 
 template <std::size_t CodeWords>
-Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups) {
+Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t mappedBytes = PaletteBytes, bool captured = false) {
     auto* root = Root.data();
     const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root)) + PaletteOffset + 0x100u;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
@@ -790,10 +800,10 @@ Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32
     const std::span<const std::uint32_t> span(code);
     const std::array<ShaderRecompiler::MemoryRegion, 3> memory{{
         {reinterpret_cast<std::uintptr_t>(span.data()), std::as_bytes(span)},
-        {reinterpret_cast<std::uintptr_t>(root), std::as_bytes(std::span(root, PaletteBytes / 4u))},
+        {reinterpret_cast<std::uintptr_t>(root), std::as_bytes(std::span(root, mappedBytes / 4u))},
         {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
     }};
-    return Execute(device, span, root, memory, groups, Lanes, 64);
+    return Execute(device, span, root, memory, groups, Lanes, 64, captured);
 }
 
 template <std::size_t CodeWords>
@@ -2011,6 +2021,59 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
         Require(Group(reads, group) == Group(control, 0), "pointer image table read: key " + Hex(readKeys[group]) + " differs from the direct binding of its masked entry");
     }
     RequireRed(reads, 4, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "pointer image table read: key 0x1ff masked to entry 255");
+}
+
+void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
+    const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
+    Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
+    const bool layoutOnly = AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::BindlessLayoutColumns);
+    Fill();
+    std::fill(Root.begin(), Root.end(), 0u);
+    SetEntry(0, Image(FloatTexels.data(), Format32Float));
+    SetEntry(1, Image(UintTexels.data(), Format32UInt));
+    SetEntry(2, Image(SintTexels.data(), Format32SInt));
+    Keys = {};
+    Keys[0] = 2;
+    Keys[1] = 0x08000000u;
+    const auto before = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto first = RunPointer(device, UnboundedPointerCode, 2, PaletteBytes, true);
+    const auto afterFirst = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(first), "layout-only table: valid entries faulted:\n" + first.log);
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> expected{{{0u, 2u}, {1u, 0u}}};
+    for (const auto& [group, entry] : expected) {
+        const auto* words = Root.data() + (PaletteOffset + entry * 32u) / 4u;
+        const auto control = RunDirect(device, PointClamp, {words[0], words[1], words[2], words[3]});
+        Require(Group(first, group) == Group(control, 0), "layout-only table: key " + Hex(Keys[group]) + " differs from the direct binding of entry " + std::to_string(entry));
+    }
+    Require(layoutOnly == (afterFirst.wordsRead == before.wordsRead), layoutOnly ? "layout-only table: the capture read the words of a column only bindless images read" : "layout-only table: without APS5_BINDLESS_LAYOUT_COLUMNS the capture did not read the column words");
+    Require(afterFirst.layoutShared == before.layoutShared, "layout-only table: the first capture reused a layout snapshot");
+    const auto second = RunPointer(device, UnboundedPointerCode, 2, PaletteBytes, true);
+    const auto afterSecond = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterSecond.layoutShared > afterFirst.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged column did not reuse its layout" : "layout-only table: without APS5_BINDLESS_LAYOUT_COLUMNS a capture reused a layout snapshot");
+    Require(!Faulted(second) && second.words == first.words && second.variantId == first.variantId, "layout-only table: the reused layout read differently:\n" + second.log);
+    Keys[0] = 300;
+    const auto past = RunPointer(device, UnboundedPointerCode, 1, PaletteBytes, true);
+    RequireSnapshotFault(past, "unmapped", "layout-only table: an entry past the captured palette did not fault as unmapped", true);
+    Keys[0] = 0x10000u;
+    const auto capped = RunPointer(device, UnboundedPointerCode, 1, PaletteBytes, true);
+    RequireSnapshotFault(capped, "outside the snapshot", "layout-only table: a key past the key cap did not fault as outside the snapshot", true);
+    SetEntry(300, Image(UintTexels.data(), Format32UInt));
+    Keys[0] = 300;
+    constexpr std::uint32_t ExpandedPaletteBytes = PaletteOffset + 301u * 32u;
+    const auto beforeExpanded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto expanded = RunPointer(device, UnboundedPointerCode, 1, ExpandedPaletteBytes, true);
+    const auto afterExpanded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(expanded), "layout-only table: a formerly unreadable entry that became readable at the same address faulted:\n" + expanded.log);
+    const auto* expandedWords = Root.data() + (PaletteOffset + 300u * 32u) / 4u;
+    const auto expandedControl = RunDirect(device, PointClamp, {expandedWords[0], expandedWords[1], expandedWords[2], expandedWords[3]});
+    Require(Group(expanded, 0) == Group(expandedControl, 0), "layout-only table: newly readable entry 300 differs from its direct binding");
+    Require(afterExpanded.layoutShared == beforeExpanded.layoutShared, "layout-only table: making an unreadable entry readable at the same address reused the stale layout");
+    Require(layoutOnly == (afterExpanded.wordsRead == beforeExpanded.wordsRead), layoutOnly ? "layout-only table: the rewalked layout read the column words" : "layout-only table: without APS5_BINDLESS_LAYOUT_COLUMNS the expanded column words were not read");
+    const auto expandedAgain = RunPointer(device, UnboundedPointerCode, 1, ExpandedPaletteBytes, true);
+    const auto afterExpandedAgain = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterExpandedAgain.layoutShared > afterExpanded.layoutShared), layoutOnly ? "layout-only table: a second capture of the expanded column did not reuse its layout" : "layout-only table: without APS5_BINDLESS_LAYOUT_COLUMNS a capture reused a layout snapshot after the expansion");
+    Require(!Faulted(expandedAgain) && expandedAgain.words == expanded.words && expandedAgain.variantId == expanded.variantId, "layout-only table: the reused expanded layout read differently:\n" + expandedAgain.log);
+    std::puts(layoutOnly ? "layout-only table: a column only bindless images read keeps its layout, is reused, is walked again when its readability changes and samples the same entries" : "layout-only table: the column words are read without APS5_BINDLESS_LAYOUT_COLUMNS");
 }
 
 void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
@@ -4094,6 +4157,10 @@ int main(int argc, char** argv) {
             RunMeshPixelTests(*device);
             RunMeshBorderRecordTests(*device);
             if (BindlessHeap()) RunMeshPixelFaultTests(*device);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
+            RunLayoutOnlyTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {

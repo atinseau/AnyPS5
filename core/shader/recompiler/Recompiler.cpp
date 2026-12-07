@@ -552,7 +552,9 @@ struct ResourceProgram {
         clearRegisterState(program->Blocks());
         clearRegisterState(program->Resources().blockStorage);
         if (reclaim) program->ReclaimUnusedValues();
-        plan = std::make_shared<const IrResourcePlan>(ResourceMaterializer{}.ExtractPlan(*program));
+        auto extracted = ResourceMaterializer{}.ExtractPlan(*program);
+        if (std::getenv("APS5_VERIFY_SRT_COMPACT") == nullptr) ResourceMaterializer::DropIrStorage(extracted);
+        plan = std::make_shared<const IrResourcePlan>(std::move(extracted));
     }
 
     std::unique_ptr<IrProgram> program;
@@ -640,7 +642,7 @@ std::uint64_t resourcePlanBytes(const IrResourcePlan& plan) {
     const auto text = [](const std::string& value) { return value.capacity() > std::string().capacity() ? static_cast<std::uint64_t>(value.capacity()) + 1u : std::uint64_t{0}; };
     for (const auto& input : info.inputs) total += text(input.debugName);
     for (const auto& output : info.outputs) total += text(output.debugName);
-    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
+    total += bytes(plan.compact.values) + bytes(plan.compact.arguments) + bytes(plan.compact.phiBlockIds) + bytes(plan.compact.phiBlocks) + bytes(plan.compact.sourceDwords) + bytes(plan.compact.srtReads) + bytes(plan.compact.conditions);
     if (plan.tapeSlot != nullptr) total += sizeof(SrtTapeSlot);
     return total;
 }
@@ -1343,12 +1345,12 @@ bool specializedReload() {
     return enabled && specializedCache();
 }
 
-std::vector<std::uint32_t> cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+SharedSpirv cachedSpecializeWords(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     if (!specializedCache()) return specializeWords(artifact, classes, constants, target);
     auto key = specializedCacheKey(artifact, classes, constants, target);
-    std::vector<std::uint32_t> words;
-    if (ShaderDiskCache::LoadSpecialized(key, words)) return words;
-    words = specializeWords(artifact, classes, constants, target);
+    SharedSpirv loaded;
+    if (ShaderDiskCache::LoadSpecialized(key, loaded)) return loaded;
+    auto words = specializeWords(artifact, classes, constants, target);
     ShaderDiskCache::StoreSpecialized(std::move(key), words);
     return words;
 }
@@ -1447,7 +1449,7 @@ bool keepSpecializedWords(const SharedSpirv& spirv) {
 }
 
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
+    const auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
@@ -1470,7 +1472,7 @@ SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, 
         }
         cursor += count;
     }
-    auto spirv = InternSpirv(std::move(materialized));
+    auto spirv = InternSpirv(materialized);
     module->hash = spirv.ContentHash();
     module->spirv = spirv.Weaken();
     if (compute) module->key = std::make_shared<const ModuleSpecialization>(ModuleSpecialization{{classes.begin(), classes.end()}, {constants.begin(), constants.end()}});
@@ -1512,7 +1514,7 @@ SharedSpirv specializedWords(const SpecializedModule& module, const CompiledShad
     std::vector<std::byte> key;
     if (specializedReload()) {
         key = specializedCacheKey(artifact, classes, constants, target);
-        std::vector<std::uint32_t> words;
+        SharedSpirv words;
         auto status = ShaderDiskCache::LoadStatus::Absent;
         if (ShaderDiskCache::LoadSpecialized(key, words, &status)) {
             auto spirv = InternSpirv(std::move(words));
@@ -1969,6 +1971,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     const auto& snapshot = mergeTargetImage(variant, request, captured, registrationDefaults, merged);
     RecompileResult result;
     const auto& artifact = variant.artifact;
+    if (!ResourceMaterializer::LayoutColumnsBindless(variant.info.info, variant.info.stage, snapshot, artifact.bindlessHeap)) throw std::runtime_error("ShaderRecompiler: the capture kept only the layout of an image table column that this variant does not read through the bindless heap");
     static_cast<CompiledShaderArtifact&>(result) = artifactFields(artifact);
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
         const auto index = reg - request.context.userDataBaseRegister;
@@ -2101,15 +2104,18 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     if (times != nullptr) times->plan = lapNanoseconds(mark);
     const bool tableBound = std::ranges::any_of(bindingPlan->bindings, [](const PreparedDescriptorBinding& binding) { return binding.descriptor.role == DescriptorRole::ImageTable || binding.descriptor.role == DescriptorRole::ImageStorageTable || binding.descriptor.role == DescriptorRole::SamplerTable || binding.descriptor.role == DescriptorRole::ImageTableMap; });
-    const auto resolved = ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr, tableBound || !UnboundTableSkip());
+    const bool assembleTables = tableBound || !UnboundTableSkip();
+    static const bool deferUnboundBindlessTables = std::getenv("APS5_DEFER_UNBOUND_BINDLESS_TABLES") != nullptr;
+    const bool deferTables = deferUnboundBindlessTables && !assembleTables && artifact.bindlessHeap &&
+        ResourceMaterializer::CanDeferBindlessTableResolution(variant.info.info, variant.info.stage, snapshot);
+    const auto tables = deferTables ? nullptr : ResourceMaterializer::ResolveImageTablesShared(variant.info.info, snapshot, artifact.variantId, times != nullptr ? &times->shared : nullptr, assembleTables);
     if (times != nullptr) {
         times->tables = lapNanoseconds(mark);
-        times->resolved = !snapshot.tables.tables.empty();
+        times->resolved = tables != nullptr && !snapshot.tables.tables.empty();
         times->tableBound = tableBound;
     }
-    const auto& tables = *resolved;
     BindingAllocationResult bindings;
-    DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), &tables);
+    DescriptorBindingBuilder{}.Populate(bindings, variant.bindings, *bindingPlan, variant.info.userDataBase, snapshot, partialThreads(request), tables.get());
     if (times != nullptr) times->builder = lapNanoseconds(mark);
     if (patch != nullptr) recordMemoPatch(*patch, *bindingPlan, variant, captured.images.size());
     result.workgroupMemoryDwords = WorkgroupMemoryStrideDwords(variant.info.info);
@@ -2149,14 +2155,17 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
     }
     result.shaderDataUserWords = std::move(bindings.shaderDataUserWords);
     result.poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
-    if (!tables.map.empty()) {
-        result.imageTablePoison.reserve(tables.poison.size());
-        for (const auto& poison : tables.poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
+    const bool resolvedTables = tables != nullptr && !tables->map.empty();
+    if (resolvedTables) {
+        result.imageTablePoison.reserve(tables->poison.size());
+        for (const auto& poison : tables->poison) result.imageTablePoison.push_back({poison.words, poison.dwordCount, poison.resource, static_cast<std::uint32_t>(poison.reason)});
+        result.imageTableFaults = tables->faults;
+    }
+    if (deferTables || resolvedTables) {
         result.imageTableRanges = snapshot.tables.ranges;
         result.imageTableReadRanges.reserve(snapshot.tables.tables.size());
         for (const auto& table : snapshot.tables.tables) result.imageTableReadRanges.push_back(table.readRanges.Copy());
         result.imageTableShader = snapshot.tables.shader;
-        result.imageTableFaults = tables.faults;
     }
     dumpFinalSpirv(request, result);
     if (artifact.bindlessHeap) {
@@ -2173,8 +2182,7 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
 
 }
 
-SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {
-    SharedSpirv spirv(std::move(words));
+SharedSpirv InternSpirv(SharedSpirv spirv) {
     const auto hash = spirv.ContentHash();
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, std::vector<SharedSpirv::Weak>> interned;
@@ -2350,7 +2358,8 @@ RecompileResult materializeVariant(SourceEntry& source, const RecompileRequest& 
 RecompileResult recompileOnce(const RecompileRequest& request) {
     static_cast<void>(RequestInputInfo(request));
     RequestMemoryView memory(request.context.memory);
-    const auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+    runtime.bindlessImages = BindlessLowering(request);
     ResourceSnapshot snapshot;
     constexpr ResourceMaterializer materializer;
     if (!request.useCache) {
@@ -2721,8 +2730,13 @@ std::string specializedWordsLine() {
     const auto newlyInserted = static_cast<unsigned long long>(inserted - reportedInserted.exchange(inserted, std::memory_order_relaxed));
     const auto newlyRefreshed = static_cast<unsigned long long>(refreshed - reportedRefreshed.exchange(refreshed, std::memory_order_relaxed));
     const auto newlyDropped = static_cast<unsigned long long>(dropped - reportedDropped.exchange(dropped, std::memory_order_relaxed));
+    char mappedText[192] = "";
+    if (ShaderDiskCache::MapSpecializedWords()) {
+        const auto mapped = ShaderDiskCache::MappedSpecializedTotals();
+        std::snprintf(mappedText, sizeof(mappedText), "; mapped from the disk cache: %llu modules live, %.1f MiB, %llu mapped and %llu released after a pipeline build in all", static_cast<unsigned long long>(mapped.modules), mebibytes(mapped.bytes), static_cast<unsigned long long>(mapped.mapped), static_cast<unsigned long long>(mapped.released));
+    }
     const auto print = [&](char* out, std::size_t size) {
-        return std::snprintf(out, size, "[recompile] specialized words (10 s): keep %llu modules, %.1f MiB held by the keep alone of a %.1f MiB budget, %.1f MiB in all, %llu inserted, %llu refreshed, %llu dropped%s\n", static_cast<unsigned long long>(modules), mebibytes(alone), budget, mebibytes(bytes), newlyInserted, newlyRefreshed, newlyDropped, classes.c_str());
+        return std::snprintf(out, size, "[recompile] specialized words (10 s): keep %llu modules, %.1f MiB held by the keep alone of a %.1f MiB budget, %.1f MiB in all, %llu inserted, %llu refreshed, %llu dropped%s%s\n", static_cast<unsigned long long>(modules), mebibytes(alone), budget, mebibytes(bytes), newlyInserted, newlyRefreshed, newlyDropped, mappedText, classes.c_str());
     };
     std::string text(static_cast<std::size_t>(print(nullptr, 0)), '\0');
     print(text.data(), text.size() + 1u);
@@ -3285,10 +3299,11 @@ namespace {
 
 // The capture's materialization; with pure flat slots in the plan the walk's read addresses are
 // traced into the capture (ResourceCapture::readTrace).
-void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime) {
+void materializeCapture(ResourceCapture& capture, const SrtRuntime& runtime, bool bindlessImages) {
     const auto& plan = *capture.plan;
     SrtRuntime traced = runtime;
     traced.userDataUse = &capture.userDataUse;
+    traced.bindlessImages = bindlessImages;
     if (std::none_of(plan.pureFlatSlots.begin(), plan.pureFlatSlots.end(), [](std::uint8_t pure) { return pure != 0u; })) {
         ResourceMaterializer{}.Materialize(plan, traced, capture.snapshot);
         return;
@@ -3324,7 +3339,7 @@ static std::shared_ptr<const ResourceCapture> captureResources(const RecompileRe
         capture->plan = makeResourcePlan(request);
     }
     if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-    materializeCapture(*capture, runtime);
+    materializeCapture(*capture, runtime, BindlessLowering(request));
     return capture;
 }
 
@@ -3412,7 +3427,7 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
         capture->source = handle->source;
         capture->plan = acquirePlan(request, handle->source, true, handle.get());
         trimResourcePlansOverBudget();
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }
@@ -3593,7 +3608,7 @@ std::shared_ptr<const ResourceCapture> CaptureResources(const RecompileRequest& 
         capture->plan = acquirePlan(request, handle.source, true, &handle);
         trimResourcePlansOverBudget();
         if (profile) capture->sourceNanoseconds = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
-        materializeCapture(*capture, runtime);
+        materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
 }

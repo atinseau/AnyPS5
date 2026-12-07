@@ -329,6 +329,15 @@ struct MirrorStats {
     std::uint64_t sparseBinds = 0;
     std::uint64_t evictions = 0;
     std::uint64_t rangeMirrors = 0;
+    std::uint64_t heapRunsBatched = 0;
+    std::uint64_t heapRunsPerRun = 0;
+    std::uint64_t heapRunsFlagged = 0;
+    std::uint64_t heapRunsVerified = 0;
+    std::uint64_t heapRunVerifyRaces = 0;
+    std::uint64_t heapRunsSkipped = 0;
+    std::uint64_t heapRunWatchFull = 0;
+    std::uint64_t heapRunWatchVerified = 0;
+    std::uint64_t heapRunWatchRaces = 0;
 };
 MirrorStats MirrorCounters();
 struct AddressStoreStats {
@@ -375,6 +384,10 @@ struct AddressCopy {
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
 
+enum class SplitFallback : std::uint8_t { CacheOff, NoSpace, Device, Generation, Epoch, Growth, HeapRetry, Replaced, Missed, Sparse, Dissolved, Threw, Count };
+inline constexpr std::size_t SplitFallbackCount = static_cast<std::size_t>(SplitFallback::Count);
+const char* SplitFallbackName(SplitFallback reason);
+
 class AddressCopyCounters {
 public:
     struct Totals {
@@ -398,6 +411,10 @@ public:
     explicit GuestBufferMemory(const Context& context);
     ~GuestBufferMemory();
     void AcquireRegistered();
+    std::optional<SplitFallback> AcquireRegisteredUnordered();
+    bool UnorderedIntact() const;
+    std::optional<SplitFallback> CommitUnordered();
+    std::vector<std::uint64_t> SplitSignature() const;
     // APS5_PROFILE_DRAW: the parts of one address-based build ([address] line every 10 s): the
     // registry lease, the imports pass, the mirror preparation and the mirror compare (blocks and
     // copied blocks) are timed by AcquireRegistered on the calling thread; the caller adds the
@@ -518,6 +535,44 @@ public:
     void NoteCarriedShadows(const Recorder& recorder) const;
     static std::uint64_t CarriedShadowCopies();
     static std::uint64_t WholeRangeCopyBacks();
+    static void NoteGpuStore(std::uint64_t begin, std::uint64_t end);
+    static void NoteHostWrite(std::uintptr_t address, std::size_t bytes);
+    struct EpochUploadCounts {
+        std::uint64_t shared = 0;
+        std::uint64_t sharedBytes = 0;
+        std::uint64_t copied = 0;
+        std::uint64_t copiedBytes = 0;
+        std::uint64_t absent = 0;
+        std::uint64_t epochPassed = 0;
+        std::uint64_t stored = 0;
+        std::uint64_t remapped = 0;
+        std::uint64_t dropped = 0;
+        std::uint64_t evicted = 0;
+        std::uint64_t unpublished = 0;
+        std::uint64_t verified = 0;
+        std::uint64_t mismatched = 0;
+        std::uint64_t hostDropped = 0;
+        std::uint64_t servedFirst = 0;
+        std::uint64_t refusedFirst = 0;
+        std::uint64_t firstBuilds = 0;
+        std::uint64_t firstUs = 0;
+        std::uint64_t deviceCopies = 0;
+        std::uint64_t deviceBytes = 0;
+        std::uint64_t deviceFallbacks = 0;
+    };
+    static EpochUploadCounts EpochUploadTotals();
+    struct UploadCheckCounts {
+        std::uint64_t served = 0;
+        std::uint64_t walked = 0;
+        std::uint64_t absent = 0;
+        std::uint64_t epochPassed = 0;
+        std::uint64_t stamped = 0;
+        std::uint64_t remapped = 0;
+        std::uint64_t dropped = 0;
+        std::uint64_t verified = 0;
+        std::uint64_t rejected = 0;
+    };
+    static UploadCheckCounts UploadCheckTotals();
     std::string BindingOf(std::uint64_t address, std::size_t bytes) const;
     struct CopyBackTally {
         std::uint32_t changed = 0;
@@ -629,6 +684,7 @@ private:
         bool overlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool epochHeld = false;
         std::shared_ptr<void> passShadow;
         CopyIn copyIn = CopyIn::None;
         std::shared_ptr<CopyBackTally> copyBackTally;
@@ -637,6 +693,7 @@ private:
     // How [begin, end) lies against the space's base regions.
     enum class BaseOverlap { None, Inside, Partial };
     BaseOverlap baseOverlap(std::uint64_t begin, std::uint64_t end, const Region** owner) const;
+    std::shared_ptr<const AddressSpace> takeCachedSpace(std::uint64_t generation, std::uint64_t expectedSerial, std::optional<SplitFallback>& refused);
     // Copies the space's base regions into this build's own regions (today's per-build form) and
     // drops the space: for a region that partially overlaps a base region, and for a build whose
     // imports changed under the space (`resolve`: the direct regions are re-resolved by UploadFinish).
@@ -653,6 +710,10 @@ private:
         bool writable;
     };
     void addCopiedRange(const CopiedRange& range);
+    static std::uint64_t copiedEnd(const Region& region);
+    bool epochShareable(const Region& region) const;
+    void findEpochHeld(bool addressable);
+    void serveEpochHeld(bool addressable);
     // The BDA table entry of an uploaded region.
     static ShaderRecompiler::BdaAbi::Range addressRange(const Region& region);
     static std::uint64_t servedEnd(const Region& region);
@@ -665,6 +726,7 @@ private:
     void addDescriptorRegion(std::uint64_t address, std::size_t bytes, bool atomic, bool swept, bool readOnly);
     static bool servesView(const Region& region, std::uint64_t view);
     static bool sparseHeapCandidate(const Region& region);
+    bool splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last);
     bool bindSparseMirror(Region& region, const GuestAllocations::Lease& lease);
     // Gives a region a buffer of its own with its bytes (guest memory for host-backed and writable
     // ranges, plus the write-back's reference copy for a range a descriptor writes; else its snapshot).
@@ -720,6 +782,8 @@ private:
     // no import was destroyed since.
     std::uint64_t importsEpoch = 0;
     std::uint64_t importFloor = 0;
+    bool unordered = false;
+    std::uint64_t unorderedSerial = 0;
     std::vector<Region> regions;
     // Whether `regions` is in ascending address order (true right after AcquireRegistered, whose
     // regions follow the registry's order), so AddSnapshot can search instead of scanning.
@@ -728,6 +792,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> snapshotsAcrossPages;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace AgcDriver::Graphics;
@@ -67,6 +69,10 @@ struct MockDevice {
     VkResult waitResult = VK_SUCCESS;
     VkResult pollResult = VK_SUCCESS;
     VkResult idleResult = VK_SUCCESS;
+    std::map<VkCommandBuffer, VkQueryPool> timedPool;
+    std::map<VkQueryPool, std::pair<std::uint64_t, std::uint64_t>> stamps;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+    std::size_t nextSpan = 0;
 };
 
 MockDevice mock;
@@ -207,6 +213,8 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkS
         const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfoKHR*>(submissions[0].pNext);
         entry.signal = timeline->pSignalSemaphoreValues[0];
     }
+    const auto timed = mock.timedPool.find(submissions[0].pCommandBuffers[0]);
+    if (timed != mock.timedPool.end()) mock.stamps[timed->second] = mock.nextSpan < mock.spans.size() ? mock.spans[mock.nextSpan++] : std::pair<std::uint64_t, std::uint64_t>{};
     ++mock.submits;
     if (fence != VK_NULL_HANDLE) ++mock.submitsWithFence;
     mock.queue.push_back(entry);
@@ -227,6 +235,30 @@ VKAPI_ATTR void VKAPI_CALL mockCmdCopyQueryPoolResults(VkCommandBuffer, VkQueryP
 VKAPI_ATTR void VKAPI_CALL mockCmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*) {}
 VKAPI_ATTR void VKAPI_CALL mockCmdDispatch(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t) {}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool* pool) {
+    std::lock_guard lock(mockLock);
+    *pool = reinterpret_cast<VkQueryPool>(mock.next++);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL mockDestroyQueryPool(VkDevice, VkQueryPool, const VkAllocationCallbacks*) {}
+
+VKAPI_ATTR void VKAPI_CALL mockCmdWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits, VkQueryPool pool, std::uint32_t) {
+    std::lock_guard lock(mockLock);
+    mock.timedPool[commands] = pool;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL mockGetQueryPoolResults(VkDevice, VkQueryPool pool, std::uint32_t, std::uint32_t count, std::size_t, void* data, VkDeviceSize, VkQueryResultFlags) {
+    std::lock_guard lock(mockLock);
+    const auto [start, end] = mock.stamps[pool];
+    auto* stamps = static_cast<std::uint64_t*>(data);
+    for (std::uint32_t index = 0; index + 1 < count; index += 2) {
+        stamps[index] = start;
+        stamps[index + 1] = end;
+    }
+    return VK_SUCCESS;
+}
 
 PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
     static const std::map<std::string_view, PFN_vkVoidFunction> table{
@@ -254,6 +286,10 @@ PFN_vkVoidFunction VKAPI_CALL mockProc(VkDevice, const char* name) {
         {"vkCmdBindPipeline", reinterpret_cast<PFN_vkVoidFunction>(mockCmdBindPipeline)},
         {"vkCmdPushConstants", reinterpret_cast<PFN_vkVoidFunction>(mockCmdPushConstants)},
         {"vkCmdDispatch", reinterpret_cast<PFN_vkVoidFunction>(mockCmdDispatch)},
+        {"vkCreateQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockCreateQueryPool)},
+        {"vkDestroyQueryPool", reinterpret_cast<PFN_vkVoidFunction>(mockDestroyQueryPool)},
+        {"vkCmdWriteTimestamp", reinterpret_cast<PFN_vkVoidFunction>(mockCmdWriteTimestamp)},
+        {"vkGetQueryPoolResults", reinterpret_cast<PFN_vkVoidFunction>(mockGetQueryPoolResults)},
     };
     const auto it = table.find(name);
     return it == table.end() ? nullptr : it->second;
@@ -607,24 +643,63 @@ void WalksAgree() {
     }
 }
 
+bool Near(double value, double expected) {
+    return std::abs(value - expected) < 1e-6;
 }
 
-int main() {
+void SplitWaits() {
+    const auto mode = Mode::Fenceless;
+    Begin(mode);
+    mock.spans = {{1'000'000, 3'000'000}, {4'000'000, 7'000'000}, {10'000'000, 14'000'000}};
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    {
+        auto context = mockContext();
+        context.limits.timestampPeriod = 1.0f;
+        Recorder recorder(context, true);
+        AgcDriver::GuestMemory::TagGpuLockThread(0x20);
+        Batch(recorder, 0);
+        AgcDriver::GuestMemory::TagGpuLockThread(0);
+        Batch(recorder, 1);
+        recorder.SyncThrough(Address(1), Length, true);
+        AgcDriver::GuestMemory::TagGpuLockThread(0xffffffffu);
+        recorder.NotePendingWrite(Address(4), Length);
+        recorder.SyncThrough(Address(4), Length, true);
+        Batch(recorder, 5);
+        recorder.SyncThrough(Address(5), Length, true);
+        const auto queueZero = Recorder::SyncWaitSplitFor(true);
+        const auto other = Recorder::SyncWaitSplitFor(false);
+        Expect(mode, queueZero.waits == 1 && queueZero.unstamped == 0 && Near(queueZero.aheadMs[0], 0) && Near(queueZero.aheadMs[1], 0) && Near(queueZero.aheadMs[2], 2), "the wait of queue 0 did not charge the 2 ms batch of queue 0x20 ahead of its target to the other queues");
+        Expect(mode, Near(queueZero.targetMs, 3) && Near(queueZero.gapMs, 1) && Near(queueZero.restMs, queueZero.waitMs - 6) && queueZero.openTargets == 0, "the wait of queue 0 did not split into its 3 ms target, the 1 ms between the batches and the rest outside their 6 ms");
+        Expect(mode, other.waits == 2 && other.unstamped == 1 && Near(other.targetMs, 4) && Near(other.aheadMs[0] + other.aheadMs[1] + other.aheadMs[2], 0) && Near(other.gapMs, 0), "the untagged waits did not count one 4 ms target alone and one batch without stamps");
+        Expect(mode, other.openTargets == 1 && Near(other.openTargetMs, 4) && other.openEarlierMs >= 0 && other.openEarlierMs <= 4 && other.aloneWaits == 1 && Near(other.aloneTargetMs, 4) && Near(other.aloneWaitMs + other.unstampedMs, other.waitMs), "the open target submitted by the wait was not counted alone with its 4 ms batch");
+        Expect(mode, Near(other.waitMs, other.targetMs + other.gapMs + other.restMs + other.unstampedMs), "the parts of the untagged waits do not add up to their wait");
+        recorder.Sync();
+    }
+    ExpectNoLeaks(mode);
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
-        for (const auto mode : Modes) {
-            Configuration(mode);
-            ReapCost(mode);
-            HeldFirstBatch(mode);
-            PartialPrefix(mode);
-            TimelineWaits(mode);
-            LockedSyncThrough(mode);
-            SubmitFailure(mode);
-            FailedWait(mode, VK_ERROR_DEVICE_LOST);
-            FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
-            FailedPoll(mode);
+        if (argc == 2 && std::string_view(argv[1]) == "--sync-wait-split") {
+            SplitWaits();
+        } else {
+            for (const auto mode : Modes) {
+                Configuration(mode);
+                ReapCost(mode);
+                HeldFirstBatch(mode);
+                PartialPrefix(mode);
+                TimelineWaits(mode);
+                LockedSyncThrough(mode);
+                SubmitFailure(mode);
+                FailedWait(mode, VK_ERROR_DEVICE_LOST);
+                FailedWait(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
+                FailedPoll(mode);
+            }
+            TimelineCreationFails();
+            WalksAgree();
         }
-        TimelineCreationFails();
-        WalksAgree();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

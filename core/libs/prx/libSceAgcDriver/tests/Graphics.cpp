@@ -11599,6 +11599,7 @@ void copiedWriterIndirectOverlapTests() {
 
         auto copiedWriters = DrawCopiedWriters();
         copiedWriters->push_back(writer);
+        PublishCopiedWriters(*copiedWriters);
 
         const auto overlapsMain = [&](const auto& w) { return w->WritesOverlap(directAddress, 16); };
         const auto overlapsPR = [&](const auto& w) { return w->CopiedWritesOverlap(directAddress, 16); };
@@ -11612,8 +11613,34 @@ void copiedWriterIndirectOverlapTests() {
         const auto copiedOverlapsPR = [&](const auto& w) { return w->CopiedWritesOverlap(copiedAddress, 16); };
         Require(std::any_of(copiedWriters->begin(), copiedWriters->end(), copiedOverlapsPR), "PR's check must flag an overlap over copied arguments");
 
+        const bool lockFreeOff = RuntimeSwitches::Set(RuntimeSwitch::NoLockFreeDrawRecords);
+        const bool verifyOn = RuntimeSwitches::Set(RuntimeSwitch::VerifyDrawRecords);
+        RuntimeSwitches::Assign(RuntimeSwitch::NoLockFreeDrawRecords, false);
+        RuntimeSwitches::Assign(RuntimeSwitch::VerifyDrawRecords, false);
+        Require(IndirectRecordsPending(context, copiedAddress, 16), "a published copied writer did not keep the indirect records over its write pending");
+        Require(!IndirectRecordsPending(context, directAddress, 16), "a direct write kept indirect records pending");
+        {
+            std::atomic<bool> held{false}, done{false}, released{false};
+            std::thread holder([&] {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                held.store(true);
+                for (int wait = 0; wait < 500 && !done.load(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                released.store(true);
+            });
+            while (!held.load()) std::this_thread::yield();
+            const bool pending = IndirectRecordsPending(context, copiedAddress + (std::uint64_t{1} << 30), 16);
+            const bool answeredWhileHeld = !released.load();
+            done.store(true);
+            holder.join();
+            Require(!pending && answeredWhileHeld, "indirect records no copied writer overlaps waited for the GPU lock");
+        }
+        RuntimeSwitches::Assign(RuntimeSwitch::NoLockFreeDrawRecords, lockFreeOff);
+        RuntimeSwitches::Assign(RuntimeSwitch::VerifyDrawRecords, verifyOn);
+
         copiedWriters->erase(std::remove(copiedWriters->begin(), copiedWriters->end(), writer), copiedWriters->end());
         writer->WriteBack();
+        PublishCopiedWriters(*copiedWriters);
+        Require(!IndirectRecordsPending(context, copiedAddress, 16), "a retired copied writer kept indirect records pending");
     }
 
     {
@@ -15631,6 +15658,47 @@ void pipelineDeferredBuildTests() {
     Require(mock.live == 0, "deferred pipeline builds leaked Vulkan objects past ClearCachedPipelines");
 }
 
+void pipelineAheadBuildTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex;
+    ShaderRecompiler::RecompileResult fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 411;
+    fragment.variantId = 412;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const std::array<std::uint32_t, 1> mainKey{61};
+    const std::array<std::uint32_t, 1> fragmentKey{62};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    Require(!QueuePipelineAhead(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL), "a pipeline that links from pipeline libraries was queued for a full build ahead");
+    State state;
+    state.rasterizerDiscard = true;
+    const auto created = mock.pipelineCreateCount;
+    Require(QueuePipelineAhead(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL), "a cold pipeline was not queued for a build ahead");
+    auto pipeline = CachedPipeline(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
+    Require(pipeline != nullptr && mock.pipelineCreateCount == created + 1, "the draw built its pipeline again besides the build ahead");
+    Require(!QueuePipelineAhead(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL), "a resident pipeline was queued for a build ahead");
+    Require(CachedPipeline(context, state, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL) == pipeline && mock.pipelineCreateCount == created + 1, "the build ahead stored the pipeline under another key than the draw's");
+    std::vector<VertexInputLayout> layouts(16);
+    for (std::uint32_t index = 0; index < layouts.size(); ++index) {
+        layouts[index].bindings.push_back({0, 16u + 4u * index, VK_VERTEX_INPUT_RATE_VERTEX});
+        Require(QueuePipelineAhead(context, state, layouts[index], resources, shaders, VK_IMAGE_LAYOUT_GENERAL), "a cold configuration was not queued for a build ahead");
+    }
+    for (const auto& layout : layouts) {
+        Require(CachedPipeline(context, state, layout, resources, shaders, VK_IMAGE_LAYOUT_GENERAL) != nullptr, "a configuration queued ahead returned no pipeline");
+    }
+    Require(mock.pipelineCreateCount == created + 17, "draws and builds ahead built a queued configuration twice");
+    ClearCachedPipelines(context.device);
+    pipeline.reset();
+    Require(mock.live == 0, "pipeline builds ahead leaked Vulkan objects past ClearCachedPipelines");
+}
+
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
 // entries keep coming back after their eviction, so the bound doubles and a later pass finds every
 // pipeline resident; a bound set with APS5_PIPELINE_STORE_ENTRIES never moves.
@@ -16809,6 +16877,29 @@ void loopGuardReadbackTests(std::string_view mode) {
     Require(mock.live == 0, "the loop guard readback test leaked Vulkan objects");
 }
 
+void indirectRecordLearningTests() {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint64_t settledVariant = 0x51;
+    constexpr std::uint64_t otherCpuVariant = 0x52;
+    constexpr std::uint64_t gpuVariant = 0x53;
+    const bool wasSet = RuntimeSwitches::Set(RuntimeSwitch::NoSettledIndirectRead);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSettledIndirectRead, false);
+    NoteIndirectRecordsRead(settledVariant, true, true);
+    NoteIndirectRecordsRead(otherCpuVariant, true, false);
+    NoteIndirectRecordsRead(gpuVariant, false, false);
+    Require(IndirectRecordsReadOnCpu(settledVariant) && IndirectRecordsReadOnCpu(otherCpuVariant) && !IndirectRecordsReadOnCpu(gpuVariant), "the programs learned as read on the CPU are not the ones whose records were read on the CPU");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSettledIndirectRead, true);
+    Require(!IndirectRecordsReadOnCpu(settledVariant), "with APS5_NO_SETTLED_INDIRECT_READ set, a program learned from settled records is still read before its stages");
+    Require(IndirectRecordsReadOnCpu(otherCpuVariant), "with APS5_NO_SETTLED_INDIRECT_READ set, a program learned from records read on the CPU for another reason is no longer read before its stages");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSettledIndirectRead, false);
+    Require(IndirectRecordsReadOnCpu(settledVariant), "clearing APS5_NO_SETTLED_INDIRECT_READ did not bring back the program learned from settled records");
+    NoteIndirectRecordsRead(settledVariant, false, false);
+    Require(!IndirectRecordsReadOnCpu(settledVariant), "a later GPU-side read left the program learned as read on the CPU");
+    NoteIndirectRecordsRead(0, true, true);
+    Require(!IndirectRecordsReadOnCpu(0), "a draw without a variant id was learned");
+    RuntimeSwitches::Assign(RuntimeSwitch::NoSettledIndirectRead, wasSet);
+}
+
 void commandStateTests() {
     using namespace AgcDriver::Graphics;
     using namespace CommandStateLog;
@@ -17297,6 +17388,11 @@ int main(int argc, char** argv) {
             stencilReferenceUnusedTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--indirect-record-learning") {
+            indirectRecordLearningTests();
+            std::cout << "indirect record learning tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--command-state") {
             commandStateTests();
             std::cout << "graphics command state suppression tests passed\n";
@@ -17347,6 +17443,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
             pipelineDeferredBuildTests();
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-ahead-build") {
+            pipelineAheadBuildTests();
+            std::cout << "pipelines built ahead serve their draws without a second build\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {

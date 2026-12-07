@@ -25,6 +25,7 @@ VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& ta
 bool DepthTargetOverlaps(const DepthTarget& target, std::uint64_t address, std::uint64_t bytes);
 const char* DepthPlanesObligation(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 const char* DepthTargetObligation(const Context& context, const DepthTarget& target, bool depthWritten);
+void PresyncClearedHtile(const Context& context, const DepthTarget& target);
 SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTarget& target);
 SampleOrderTarget DepthSurfaceMaskedTarget(const Context& context, const DepthTarget& target);
 DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const DepthTarget& target);

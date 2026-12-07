@@ -2308,6 +2308,23 @@ public:
         task();
     }
 
+    bool TrySubmit(std::function<void()>& task, bool budgeted) {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock() || threads == 0 || closed) return false;
+        const auto sequence = submitted + 1;
+        const auto entry = unfinished.insert(sequence);
+        try {
+            tasks.push_back({std::move(task), nullptr, sequence, budgeted});
+        } catch (...) {
+            unfinished.erase(entry.first);
+            throw;
+        }
+        submitted = sequence;
+        lock.unlock();
+        ready.notify_one();
+        return true;
+    }
+
     void SubmitBackground(std::function<void()> task) {
         {
             std::unique_lock lock(mutex);
@@ -2592,6 +2609,10 @@ void SubmitRegistrationPreparation(std::function<void()> task, const PreparedSha
     RegistrationPreparePool::Instance().Submit(std::move(task), prepared);
 }
 
+void SubmitRegistrationBackground(std::function<void()> task) {
+    RegistrationPreparePool::Instance().SubmitBackground(std::move(task));
+}
+
 void PrioritizeRegistrationPreparation(PreparedShaders& prepared) {
     prepared.demanded.store(true);
     if (auto* pool = RegistrationPreparePool::Existing()) pool->Prioritize(prepared);
@@ -2639,6 +2660,10 @@ void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs) {
 
 void SubmitComputePrebuild(std::function<void()> task) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, true);
+}
+
+bool TrySubmitComputePrebuild(std::function<void()> task) {
+    return RegistrationPreparePool::Prebuild().TrySubmit(task, true);
 }
 
 void AwaitLibraryPrebuilds() {

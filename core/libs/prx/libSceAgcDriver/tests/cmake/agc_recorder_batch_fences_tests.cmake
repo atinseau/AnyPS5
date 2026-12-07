@@ -7,8 +7,10 @@ configure_windows_unwind(agc_recorder_batch_fences_tests)
 if(BUILD_TESTING)
     set_target_properties(agc_recorder_batch_fences_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_recorder_batch_fences COMMAND agc_recorder_batch_fences_tests)
+    add_test(NAME agc_recorder_sync_wait_split COMMAND agc_recorder_batch_fences_tests --sync-wait-split)
+    set_tests_properties(agc_recorder_sync_wait_split PROPERTIES ENVIRONMENT "APS5_PROFILE_DRAW=1" TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_recorder_batch_fences PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_batch_fences agc_recorder_sync_wait_split PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

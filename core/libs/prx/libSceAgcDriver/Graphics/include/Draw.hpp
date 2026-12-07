@@ -40,6 +40,7 @@ enum class DrawResult { Handled, NeedsIndividualRecords };
 // APS5_NO_DRAW_RECIPE=1).
 DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const std::vector<std::uint32_t>* contentKey = nullptr);
 std::vector<std::uint32_t> DrawResourceContentKey(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders);
+bool QueueDrawPipelineAhead(const Context& context, const State& state, std::span<const CompiledShader> shaders);
 
 struct PixelFunctionLdsLayouts {
     VkDescriptorSetLayout empty = VK_NULL_HANDLE;
@@ -157,7 +158,7 @@ void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten = fa
 std::array<std::uint64_t, static_cast<std::size_t>(IndirectDrawPath::Count)> IndirectDrawCounts();
 void CountEmptyIndirectDraw(double readMs);
 std::uint64_t EmptyIndirectDrawCount();
-void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu);
+void NoteIndirectRecordsRead(std::uint64_t variant, bool onCpu, bool settled);
 bool IndirectRecordsReadOnCpu(std::uint64_t variant);
 bool IndirectRecordsPending(const Context& context, std::uint64_t address, std::size_t bytes);
 
@@ -192,6 +193,7 @@ void CountDrawSkip(DrawSkip kind, double us);
 // which the switch can turn into APS5_NO_RECORD_COPIED_DRAWS. Until then such draws are recorded and
 // waited for at once. Read and written under GuestMemory::GpuMutex, like the device's list.
 std::shared_ptr<std::vector<std::shared_ptr<ShaderResources>>> DrawCopiedWriters();
+void PublishCopiedWriters(const std::vector<std::shared_ptr<ShaderResources>>& writers);
 
 void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass);
 std::vector<std::pair<std::uint64_t, std::uint64_t>> PipelinedColorMetadataPassWrites(const ColorMetadataPass& pass);

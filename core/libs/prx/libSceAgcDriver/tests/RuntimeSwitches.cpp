@@ -38,8 +38,40 @@ void registry() {
     for (std::size_t index = 0; index < static_cast<std::size_t>(RuntimeSwitch::Count); ++index) {
         const auto id = static_cast<RuntimeSwitch>(index);
         Require(RuntimeSwitches::Find(RuntimeSwitches::Name(id)) == id, std::string("the name of a switch does not find it: ") + RuntimeSwitches::Name(id));
+        if (id == RuntimeSwitch::EpochUploadsFirst || id == RuntimeSwitch::EpochUploadChecks || id == RuntimeSwitch::ScratchPoolStreamZero || id == RuntimeSwitch::ShareSuppliedWords || id == RuntimeSwitch::GpuReadOnlyReads || id == RuntimeSwitch::CheckSuppliedWords || id == RuntimeSwitch::StampSuppliedWords || id == RuntimeSwitch::BindlessKeepRecent || id == RuntimeSwitch::BindlessLayoutColumns || id == RuntimeSwitch::WideKeptBytes || id == RuntimeSwitch::HtilePresync || id == RuntimeSwitch::CrossQueueReach || id == RuntimeSwitch::DeviceBdaTables || id == RuntimeSwitch::AddressStoreBounds || id == RuntimeSwitch::DeviceEpochUploads || id == RuntimeSwitch::DispatchHostReadAtSubmit) continue;
         Require(RuntimeSwitches::Set(id) == (std::getenv(RuntimeSwitches::Name(id)) != nullptr), std::string("a switch does not start as the environment sets it: ") + RuntimeSwitches::Name(id));
     }
+    Require(RuntimeSwitches::Find("APS5_EPOCH_UPLOADS_FIRST") == RuntimeSwitch::EpochUploadsFirst && RuntimeSwitches::Find("APS5_EPOCH_UPLOAD_CHECKS") == RuntimeSwitch::EpochUploadChecks, "the epoch upload settings are not runtime switches");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::EpochUploadsFirst), "APS5_EPOCH_UPLOADS_FIRST=0 started set");
+    Require(RuntimeSwitches::Set(RuntimeSwitch::EpochUploadChecks), "APS5_EPOCH_UPLOAD_CHECKS=1 did not start set");
+    Require(RuntimeSwitches::Find("APS5_SCRATCH_POOL_STREAM_ZERO") == RuntimeSwitch::ScratchPoolStreamZero, "APS5_SCRATCH_POOL_STREAM_ZERO is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::ScratchPoolStreamZero), "APS5_SCRATCH_POOL_STREAM_ZERO=0 started set");
+    Require(RuntimeSwitches::Find("APS5_SHARE_SUPPLIED_WORDS") == RuntimeSwitch::ShareSuppliedWords, "APS5_SHARE_SUPPLIED_WORDS is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::ShareSuppliedWords), "APS5_SHARE_SUPPLIED_WORDS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_NO_SETTLED_INDIRECT_READ") == RuntimeSwitch::NoSettledIndirectRead, "APS5_NO_SETTLED_INDIRECT_READ is not a runtime switch");
+    Require(RuntimeSwitches::Set(RuntimeSwitch::NoSettledIndirectRead), "APS5_NO_SETTLED_INDIRECT_READ=1 did not start set");
+    Require(RuntimeSwitches::Find("APS5_GPU_READ_ONLY_READS") == RuntimeSwitch::GpuReadOnlyReads, "APS5_GPU_READ_ONLY_READS is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::GpuReadOnlyReads), "APS5_GPU_READ_ONLY_READS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_CHECK_SUPPLIED_WORDS") == RuntimeSwitch::CheckSuppliedWords && RuntimeSwitches::Find("APS5_STAMP_SUPPLIED_WORDS") == RuntimeSwitch::StampSuppliedWords, "the supplied word checks are not runtime switches");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && !RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "APS5_CHECK_SUPPLIED_WORDS=0 or APS5_STAMP_SUPPLIED_WORDS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_BINDLESS_KEEP_RECENT") == RuntimeSwitch::BindlessKeepRecent, "APS5_BINDLESS_KEEP_RECENT is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), "APS5_BINDLESS_KEEP_RECENT=0 started set");
+    Require(RuntimeSwitches::Find("APS5_BINDLESS_LAYOUT_COLUMNS") == RuntimeSwitch::BindlessLayoutColumns, "APS5_BINDLESS_LAYOUT_COLUMNS is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::BindlessLayoutColumns), "APS5_BINDLESS_LAYOUT_COLUMNS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_WIDE_KEPT_BYTES") == RuntimeSwitch::WideKeptBytes, "APS5_WIDE_KEPT_BYTES is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::WideKeptBytes), "APS5_WIDE_KEPT_BYTES=0 started set");
+    Require(RuntimeSwitches::Find("APS5_HTILE_PRESYNC") == RuntimeSwitch::HtilePresync, "APS5_HTILE_PRESYNC is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::HtilePresync), "APS5_HTILE_PRESYNC=0 started set");
+    Require(RuntimeSwitches::Find("APS5_CROSS_QUEUE_REACH") == RuntimeSwitch::CrossQueueReach, "APS5_CROSS_QUEUE_REACH is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::CrossQueueReach), "APS5_CROSS_QUEUE_REACH=0 started set");
+    Require(RuntimeSwitches::Find("APS5_DEVICE_BDA_TABLES") == RuntimeSwitch::DeviceBdaTables, "APS5_DEVICE_BDA_TABLES is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::DeviceBdaTables), "APS5_DEVICE_BDA_TABLES=0 started set");
+    Require(RuntimeSwitches::Find("APS5_ADDRESS_STORE_BOUNDS") == RuntimeSwitch::AddressStoreBounds, "APS5_ADDRESS_STORE_BOUNDS is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::AddressStoreBounds), "APS5_ADDRESS_STORE_BOUNDS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_DEVICE_EPOCH_UPLOADS") == RuntimeSwitch::DeviceEpochUploads, "APS5_DEVICE_EPOCH_UPLOADS is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::DeviceEpochUploads), "APS5_DEVICE_EPOCH_UPLOADS=0 started set");
+    Require(RuntimeSwitches::Find("APS5_DISPATCH_HOST_READ_AT_SUBMIT") == RuntimeSwitch::DispatchHostReadAtSubmit, "APS5_DISPATCH_HOST_READ_AT_SUBMIT is not a runtime switch");
+    Require(!RuntimeSwitches::Set(RuntimeSwitch::DispatchHostReadAtSubmit), "APS5_DISPATCH_HOST_READ_AT_SUBMIT=0 started set");
     Require(RuntimeSwitches::Find("APS5_NO_BARRIER_BATCH") == RuntimeSwitch::NoBarrierBatch, "APS5_NO_BARRIER_BATCH is not a runtime switch");
     Require(RuntimeSwitches::Find("APS5_DRAW_TABLE_SNAPSHOT") == RuntimeSwitch::TableSnapshot, "APS5_DRAW_TABLE_SNAPSHOT is not a runtime switch");
     Require(RuntimeSwitches::Find("APS5_WIDE_LIBRARY_KEYS") == RuntimeSwitch::WideLibraryKeys, "APS5_WIDE_LIBRARY_KEYS is not a runtime switch");
@@ -89,6 +121,10 @@ void arms() {
     Require(Refusal("60:A|X-Y=APS5_NO_BARRIER_BATCH").find("may only contain letters, digits and _") != std::string::npos, "an arm name with punctuation was not refused");
     Require(Refusal("60:A|X=").find("empty switch name") != std::string::npos, "a group without switches was not refused");
     Require(Refusal("60:A|X=APS5_NO_BARRIER_BATCH+APS5_NO_BARRIER_BATCH").find("listed twice") != std::string::npos, "a group listing a switch twice was not refused");
+    const auto settled = AbSchedule::Parse("90:A|G=APS5_NO_SETTLED_INDIRECT_READ", "", "");
+    Require(settled.arms.size() == 2 && settled.arms[1].name == "G" && settled.switches.size() == 1 && settled.switches[0] == RuntimeSwitch::NoSettledIndirectRead, "an arm toggling APS5_NO_SETTLED_INDIRECT_READ was not parsed");
+    const auto readOnly = AbSchedule::Parse("90:A|R=APS5_GPU_READ_ONLY_READS", "", "");
+    Require(readOnly.arms.size() == 2 && readOnly.arms[1].name == "R" && readOnly.switches.size() == 1 && readOnly.switches[0] == RuntimeSwitch::GpuReadOnlyReads, "an arm toggling APS5_GPU_READ_ONLY_READS was not parsed");
 }
 
 void schedule() {
@@ -202,6 +238,69 @@ int rotated() {
     return 0;
 }
 
+int gpuReadOnly() {
+    try {
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::GpuReadOnlyReads), "APS5_GPU_READ_ONLY_READS unset in the environment started set");
+        auto lines = AgcDriver::Graphics::AbAtPresent(1, 0.0);
+        Require(lines.size() == 2 && lines[1] == "[ab] phase A 0 begins at present 1 (t 0.000 s): APS5_GPU_READ_ONLY_READS unset\n", "the line of phase A 0 differs: " + (lines.empty() ? std::string() : lines.back()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::GpuReadOnlyReads), "phase A set APS5_GPU_READ_ONLY_READS");
+        lines = AgcDriver::Graphics::AbAtPresent(2, 6.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase R 1 begins at present 2 (t 6.000 s): APS5_GPU_READ_ONLY_READS set\n", "the line of phase R 1 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(RuntimeSwitches::Set(RuntimeSwitch::GpuReadOnlyReads), "phase R did not set APS5_GPU_READ_ONLY_READS");
+        lines = AgcDriver::Graphics::AbAtPresent(3, 12.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase A 2 begins at present 3 (t 12.000 s): APS5_GPU_READ_ONLY_READS unset\n", "the line of phase A 2 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::GpuReadOnlyReads), "phase A did not clear APS5_GPU_READ_ONLY_READS again");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::printf("runtime switch GPU read-only test passed\n");
+    return 0;
+}
+
+int suppliedWords() {
+    try {
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "APS5_CHECK_SUPPLIED_WORDS unset and APS5_STAMP_SUPPLIED_WORDS=1 did not start as the environment sets them");
+        auto lines = AgcDriver::Graphics::AbAtPresent(1, 0.0);
+        Require(lines.size() == 2 && lines[1] == "[ab] phase A 0 begins at present 1 (t 0.000 s): APS5_CHECK_SUPPLIED_WORDS unset, APS5_STAMP_SUPPLIED_WORDS set\n", "the line of phase A 0 differs: " + (lines.empty() ? std::string() : lines.back()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "phase A changed the environment's settings");
+        lines = AgcDriver::Graphics::AbAtPresent(2, 6.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase check 1 begins at present 2 (t 6.000 s): APS5_CHECK_SUPPLIED_WORDS set, APS5_STAMP_SUPPLIED_WORDS set\n", "the line of phase check 1 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "phase check did not set APS5_CHECK_SUPPLIED_WORDS");
+        lines = AgcDriver::Graphics::AbAtPresent(3, 12.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase unstamped 2 begins at present 3 (t 12.000 s): APS5_CHECK_SUPPLIED_WORDS unset, APS5_STAMP_SUPPLIED_WORDS unset\n", "the line of phase unstamped 2 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && !RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "phase unstamped did not clear APS5_STAMP_SUPPLIED_WORDS");
+        lines = AgcDriver::Graphics::AbAtPresent(4, 18.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase A 3 begins at present 4 (t 18.000 s): APS5_CHECK_SUPPLIED_WORDS unset, APS5_STAMP_SUPPLIED_WORDS set\n", "the line of phase A 3 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::CheckSuppliedWords) && RuntimeSwitches::Set(RuntimeSwitch::StampSuppliedWords), "phase A did not restore the environment's settings");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::printf("runtime switch supplied words test passed\n");
+    return 0;
+}
+
+int bindlessKeepRecent() {
+    try {
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), "APS5_BINDLESS_KEEP_RECENT unset in the environment started set");
+        auto lines = AgcDriver::Graphics::AbAtPresent(1, 0.0);
+        Require(lines.size() == 2 && lines[1] == "[ab] phase A 0 begins at present 1 (t 0.000 s): APS5_BINDLESS_KEEP_RECENT unset\n", "the line of phase A 0 differs: " + (lines.empty() ? std::string() : lines.back()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), "phase A set APS5_BINDLESS_KEEP_RECENT");
+        lines = AgcDriver::Graphics::AbAtPresent(2, 6.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase keep 1 begins at present 2 (t 6.000 s): APS5_BINDLESS_KEEP_RECENT set\n", "the line of phase keep 1 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), "phase keep did not set APS5_BINDLESS_KEEP_RECENT");
+        lines = AgcDriver::Graphics::AbAtPresent(3, 12.0);
+        Require(lines.size() == 1 && lines[0] == "[ab] phase A 2 begins at present 3 (t 12.000 s): APS5_BINDLESS_KEEP_RECENT unset\n", "the line of phase A 2 differs: " + (lines.empty() ? std::string() : lines.front()));
+        Require(!RuntimeSwitches::Set(RuntimeSwitch::BindlessKeepRecent), "phase A did not clear APS5_BINDLESS_KEEP_RECENT again");
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAILED: %s\n", error.what());
+        return 1;
+    }
+    std::printf("runtime switch bindless keep recent test passed\n");
+    return 0;
+}
+
 int refused() {
     SetEnvironment("APS5_AB", "5:APS5_FULL_BARRIERS");
     try {
@@ -222,6 +321,31 @@ int refused() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "refused") return refused();
+    if (argc > 1 && std::string_view(argv[1]) == "gpu-read-only") {
+        SetEnvironment("APS5_GPU_READ_ONLY_READS", nullptr);
+        SetEnvironment("APS5_AB", "5:A|R=APS5_GPU_READ_ONLY_READS");
+        SetEnvironment("APS5_AB_START", "1");
+        SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_AB_ROTATE", nullptr);
+        return gpuReadOnly();
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "supplied-words") {
+        SetEnvironment("APS5_CHECK_SUPPLIED_WORDS", nullptr);
+        SetEnvironment("APS5_STAMP_SUPPLIED_WORDS", "1");
+        SetEnvironment("APS5_AB", "5:A|check=APS5_CHECK_SUPPLIED_WORDS|unstamped=APS5_STAMP_SUPPLIED_WORDS");
+        SetEnvironment("APS5_AB_START", "1");
+        SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_AB_ROTATE", nullptr);
+        return suppliedWords();
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "bindless-keep-recent") {
+        SetEnvironment("APS5_BINDLESS_KEEP_RECENT", nullptr);
+        SetEnvironment("APS5_AB", "5:A|keep=APS5_BINDLESS_KEEP_RECENT");
+        SetEnvironment("APS5_AB_START", "1");
+        SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_AB_ROTATE", nullptr);
+        return bindlessKeepRecent();
+    }
     if (argc > 1 && std::string_view(argv[1]) == "rotated") {
         SetEnvironment("APS5_NO_BARRIER_BATCH", "1");
         SetEnvironment("APS5_AB", "5:A|X=APS5_NO_BARRIER_BATCH");
@@ -235,6 +359,23 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_AB", "5:APS5_NO_BARRIER_BATCH");
         SetEnvironment("APS5_AB_START", "3");
         SetEnvironment("APS5_AB_SETTLE", nullptr);
+        SetEnvironment("APS5_EPOCH_UPLOADS_FIRST", "0");
+        SetEnvironment("APS5_EPOCH_UPLOAD_CHECKS", "1");
+        SetEnvironment("APS5_SCRATCH_POOL_STREAM_ZERO", "0");
+        SetEnvironment("APS5_SHARE_SUPPLIED_WORDS", "0");
+        SetEnvironment("APS5_NO_SETTLED_INDIRECT_READ", "1");
+        SetEnvironment("APS5_GPU_READ_ONLY_READS", "0");
+        SetEnvironment("APS5_CHECK_SUPPLIED_WORDS", "0");
+        SetEnvironment("APS5_STAMP_SUPPLIED_WORDS", "0");
+        SetEnvironment("APS5_BINDLESS_KEEP_RECENT", "0");
+        SetEnvironment("APS5_BINDLESS_LAYOUT_COLUMNS", "0");
+        SetEnvironment("APS5_WIDE_KEPT_BYTES", "0");
+        SetEnvironment("APS5_HTILE_PRESYNC", "0");
+        SetEnvironment("APS5_CROSS_QUEUE_REACH", "0");
+        SetEnvironment("APS5_DEVICE_BDA_TABLES", "0");
+        SetEnvironment("APS5_ADDRESS_STORE_BOUNDS", "0");
+        SetEnvironment("APS5_DEVICE_EPOCH_UPLOADS", "0");
+        SetEnvironment("APS5_DISPATCH_HOST_READ_AT_SUBMIT", "0");
         registry();
         parse();
         arms();

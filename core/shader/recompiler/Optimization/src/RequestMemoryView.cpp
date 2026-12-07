@@ -35,6 +35,12 @@ RequestMemoryView::RequestMemoryView(std::span<const MemoryRegion> memoryRegions
             fail("RequestMemoryView::RequestMemoryView memory regions overlap");
         }
     }
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const MemoryRegion& region : regions) {
+        hash = (hash ^ region.guestAddress) * 0x100000001b3ull;
+        hash = (hash ^ region.bytes.size()) * 0x100000001b3ull;
+    }
+    extents = hash | 1u;
 }
 
 bool RequestMemoryView::ReadGuestMemory(void* userContext, std::uint64_t address, std::uint32_t* value) {
@@ -87,6 +93,10 @@ bool RequestMemoryView::Covered(void* userContext, std::uint64_t address, std::u
     return true;
 }
 
+std::uint64_t RequestMemoryView::LayoutGeneration(void* userContext, std::uint64_t, std::uint64_t) {
+    return static_cast<const RequestMemoryView*>(userContext)->extents;
+}
+
 SrtRuntime RequestMemoryView::MakeRuntime(std::span<const std::uint32_t> userData, std::uint64_t shaderBase) {
     SrtRuntime runtime;
     runtime.userData = userData;
@@ -95,6 +105,7 @@ SrtRuntime RequestMemoryView::MakeRuntime(std::span<const std::uint32_t> userDat
     runtime.readMemory = &ReadGuestMemory;
     runtime.readSpecializationMemory = &ReadGuestMemory;
     runtime.accessible = &Covered;
+    runtime.layoutGeneration = &LayoutGeneration;
     return runtime;
 }
 

@@ -1737,6 +1737,9 @@ struct PipelineStore {
     std::unordered_map<std::uint64_t, std::list<std::uint64_t>::iterator> evictedKeys;
     std::size_t evictionsSinceCheck = 0;
     std::size_t returnsSinceCheck = 0;
+    std::unordered_set<std::uint64_t> ahead;
+    std::uint64_t aheadQueued = 0;
+    std::uint64_t aheadUsed = 0;
     static constexpr std::size_t BaseEntries = 1024;
     static constexpr std::size_t MaximumEntries = 4096;
 };
@@ -1811,9 +1814,12 @@ void reportPipelines(PipelineStore& store) {
     if (now - store.lastReport < std::chrono::seconds(10)) return;
     store.lastReport = now;
     const auto lookups = store.hits + store.misses + store.uncached;
-    AgcDriver::ProfilePrint_nid_no_patch( "[pipecache] %llu lookups over 10 s: %llu hits (%.0f%%), %llu misses, %llu private (no variant id), %llu evicted, %zu cached\n", static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(store.hits), lookups != 0 ? 100.0 * static_cast<double>(store.hits) / static_cast<double>(lookups) : 0.0, static_cast<unsigned long long>(store.misses), static_cast<unsigned long long>(store.uncached), static_cast<unsigned long long>(store.evicted), store.entries.size());
+    AgcDriver::ProfilePrint_nid_no_patch( "[pipecache] %llu lookups over 10 s: %llu hits (%.0f%%), %llu misses, %llu private (no variant id), %llu evicted, %zu cached; built ahead since start: %llu queued, %llu asked for by a draw\n", static_cast<unsigned long long>(lookups), static_cast<unsigned long long>(store.hits), lookups != 0 ? 100.0 * static_cast<double>(store.hits) / static_cast<double>(lookups) : 0.0, static_cast<unsigned long long>(store.misses), static_cast<unsigned long long>(store.uncached), static_cast<unsigned long long>(store.evicted), store.entries.size(), static_cast<unsigned long long>(store.aheadQueued), static_cast<unsigned long long>(store.aheadUsed));
     store.hits = store.misses = store.uncached = store.evicted = 0;
 }
+
+bool awaitDeferredBuild(std::uint64_t hash);
+bool onDeferredBuildThread();
 
 }
 
@@ -1862,6 +1868,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
+        if (!onDeferredBuildThread() && store.ahead.erase(hash) != 0) ++store.aheadUsed;
         bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
@@ -1878,6 +1885,14 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         ++store.misses;
         ++store.totals.misses;
         noteStoreReturn(store, hash);
+    }
+    if (awaitDeferredBuild(hash)) {
+        std::lock_guard lock(store.mutex);
+        bool collision = false;
+        if (auto built = lookup(collision)) {
+            if (storeHash != nullptr) *storeHash = hash;
+            return built;
+        }
     }
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
@@ -1984,6 +1999,12 @@ DeferredPipelineBuilds& deferredBuilds() {
     return *builds;
 }
 
+thread_local std::uint64_t deferredBuildOnThread = 0;
+
+bool onDeferredBuildThread() {
+    return deferredBuildOnThread != 0;
+}
+
 bool profileDeferredBuilds() {
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return profile;
@@ -2002,6 +2023,15 @@ std::size_t deferredPipelineWords() {
     return words;
 }
 
+unsigned deferredPipelineThreads() {
+    static const unsigned threads = [] {
+        const char* value = std::getenv("APS5_DEFERRED_PIPELINE_THREADS");
+        const auto configured = value != nullptr ? static_cast<unsigned>(std::strtoul(value, nullptr, 10)) : 0u;
+        return configured != 0 ? configured : std::max(2u, std::thread::hardware_concurrency() / 4u);
+    }();
+    return threads;
+}
+
 void runDeferredBuilds() {
     auto& builds = deferredBuilds();
     for (;;) {
@@ -2017,11 +2047,13 @@ void runDeferredBuilds() {
         const auto started = std::chrono::steady_clock::now();
         try {
             const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+            deferredBuildOnThread = job->hash;
             static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());
         }
+        deferredBuildOnThread = 0;
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
         if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx finished in %.0f ms\n", static_cast<unsigned long long>(job->hash), elapsed);
         {
@@ -2048,6 +2080,55 @@ void awaitDeferredBuilds(VkDevice device) {
     }
     builds.idle.wait(lock, [&] { return builds.running == 0; });
     builds.failed.clear();
+}
+
+bool awaitDeferredBuild(std::uint64_t hash) {
+    auto& builds = deferredBuilds();
+    std::unique_lock lock(builds.mutex);
+    if (hash == deferredBuildOnThread || !builds.pending.contains(hash)) return false;
+    const auto queued = std::ranges::find_if(builds.queue, [&](const std::unique_ptr<DeferredPipelineBuild>& job) { return job->hash == hash; });
+    if (queued != builds.queue.end()) {
+        builds.queue.erase(queued);
+        builds.pending.erase(hash);
+        if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] background build 0x%016llx taken over by its draw before it started\n", static_cast<unsigned long long>(hash));
+        return false;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    builds.idle.wait(lock, [&] { return !builds.pending.contains(hash); });
+    if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] draw waited %.0f ms for the background build 0x%016llx\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), static_cast<unsigned long long>(hash));
+    return true;
+}
+
+bool queueDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t hash) {
+    auto job = std::make_unique<DeferredPipelineBuild>();
+    job->context = context;
+    job->state = state;
+    job->vertexInput = vertexInput;
+    job->mainLayout = resources.main;
+    job->fragmentLayout = resources.fragment;
+    job->split = resources.split;
+    job->mainKey.assign(resources.mainKey.begin(), resources.mainKey.end());
+    job->fragmentKey.assign(resources.fragmentKey.begin(), resources.fragmentKey.end());
+    job->attachmentLayout = attachmentLayout;
+    job->hash = hash;
+    for (const auto& shader : shaders) {
+        auto copy = shader;
+        if (shader.program != nullptr) copy.program = &job->programs.emplace_back(*shader.program);
+        if (shader.registeredImageViews != nullptr) copy.registeredImageViews = &job->views.emplace_back(*shader.registeredImageViews);
+        job->shaders.push_back(copy);
+    }
+    auto& builds = deferredBuilds();
+    {
+        std::lock_guard lock(builds.mutex);
+        if (!builds.pending.insert(hash).second) return false;
+        builds.queue.push_back(std::move(job));
+        if (!builds.started) {
+            builds.started = true;
+            for (unsigned worker = 0; worker < deferredPipelineThreads(); ++worker) std::thread(runDeferredBuilds).detach();
+        }
+    }
+    builds.wake.notify_one();
+    return true;
 }
 
 }
@@ -2086,36 +2167,35 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         synchronous = builds.failed.erase(hash) != 0;
     }
     if (synchronous) return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
-    auto job = std::make_unique<DeferredPipelineBuild>();
-    job->context = context;
-    job->state = state;
-    job->vertexInput = vertexInput;
-    job->mainLayout = resources.main;
-    job->fragmentLayout = resources.fragment;
-    job->split = resources.split;
-    job->mainKey.assign(resources.mainKey.begin(), resources.mainKey.end());
-    job->fragmentKey.assign(resources.fragmentKey.begin(), resources.fragmentKey.end());
-    job->attachmentLayout = attachmentLayout;
-    job->hash = hash;
-    for (const auto& shader : shaders) {
-        auto copy = shader;
-        if (shader.program != nullptr) copy.program = &job->programs.emplace_back(*shader.program);
-        if (shader.registeredImageViews != nullptr) copy.registeredImageViews = &job->views.emplace_back(*shader.registeredImageViews);
-        job->shaders.push_back(copy);
+    if (queueDeferredBuild(context, state, vertexInput, resources, shaders, attachmentLayout, hash) && profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx queued, its draws are skipped until it is resident\n", static_cast<unsigned long long>(hash));
+    return nullptr;
+}
+
+bool QueuePipelineAhead(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
+    if (pipelineCacheDisabled()) return false;
+    const bool narrow = narrowLibraryKeysNow();
+    PipelineLibraryKeys libraries;
+    if (libraryKeys(libraries, context, state, vertexInput, resources, shaders, narrow)) return false;
+    struct AheadKeyStorage {};
+    auto& storage = HostThreadLocal<std::vector<std::byte>, AheadKeyStorage>();
+    const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrow);
+    if (length == 0) return false;
+    const auto hash = hashKey(std::span<const std::byte>(storage.data(), length));
+    {
+        auto& store = Pipelines();
+        std::lock_guard lock(store.mutex);
+        if (store.index.contains(hash)) return false;
     }
     {
+        auto& builds = deferredBuilds();
         std::lock_guard lock(builds.mutex);
-        if (!builds.pending.insert(hash).second) return nullptr;
-        builds.queue.push_back(std::move(job));
-        if (!builds.started) {
-            builds.started = true;
-            const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);
-            for (unsigned worker = 0; worker < workers; ++worker) std::thread(runDeferredBuilds).detach();
-        }
+        if (builds.failed.contains(hash)) return false;
     }
-    builds.wake.notify_one();
-    if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx queued, its draws are skipped until it is resident\n", static_cast<unsigned long long>(hash));
-    return nullptr;
+    if (!queueDeferredBuild(context, state, vertexInput, resources, shaders, attachmentLayout, hash)) return false;
+    auto& store = Pipelines();
+    std::lock_guard lock(store.mutex);
+    if (store.ahead.insert(hash).second) ++store.aheadQueued;
+    return true;
 }
 
 void BuildPipelineStoreKey(std::vector<std::byte>& key, const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {

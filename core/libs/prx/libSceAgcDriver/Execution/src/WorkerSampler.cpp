@@ -82,36 +82,9 @@ struct Sampler {
         if (target != nullptr && !CloseHandle(target)) throw std::system_error(GetLastError(), std::system_category(), "Closing sampler thread handle");
     }
 
-    bool readStack(std::uint64_t address, std::uint64_t& value) const {
-        if (stackHigh < stackLow + sizeof(value) || address < stackLow || address > stackHigh - sizeof(value)) return false;
-        std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
-        return true;
-    }
-
     const DwarfFrames* moduleOf(std::uint64_t pc) const {
         const auto found = std::upper_bound(modules.begin(), modules.end(), pc, [](std::uint64_t value, const DwarfFrames& module) { return value < module.Base(); });
         return found != modules.begin() && std::prev(found)->Contains(pc) ? &*std::prev(found) : nullptr;
-    }
-
-    bool hasUnwindData(std::uint64_t pc) const {
-        DWORD64 imageBase = 0;
-        const auto* module = moduleOf(pc - 1);
-        return RtlLookupFunctionEntry(pc, &imageBase, nullptr) != nullptr || (module != nullptr && module->Covers(pc - 1));
-    }
-
-    DwarfFrames::Step stepDwarf(CONTEXT& context, bool leaf) {
-        const auto* module = moduleOf(context.Rip - (leaf ? 0 : 1));
-        if (module == nullptr) {
-            MEMORY_BASIC_INFORMATION memory{};
-            if (VirtualQuery(reinterpret_cast<LPCVOID>(context.Rip), &memory, sizeof(memory)) != 0 && memory.Type == MEM_IMAGE) pendingModule = reinterpret_cast<std::uint64_t>(memory.AllocationBase);
-            return DwarfFrames::Step::Failed;
-        }
-        DwarfFrames::Registers registers{context.Rax, context.Rdx, context.Rcx, context.Rbx, context.Rsi, context.Rdi, context.Rbp, context.Rsp, context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15, context.Rip};
-        const auto step = module->Unwind(registers, leaf, [&](std::uint64_t address, std::uint64_t& value) { return readStack(address, value); });
-        if (step != DwarfFrames::Step::Stepped) return step;
-        DWORD64* columns[] = {&context.Rax, &context.Rdx, &context.Rcx, &context.Rbx, &context.Rsi, &context.Rdi, &context.Rbp, &context.Rsp, &context.R8, &context.R9, &context.R10, &context.R11, &context.R12, &context.R13, &context.R14, &context.R15, &context.Rip};
-        for (std::size_t column = 0; column < registers.size(); ++column) *columns[column] = registers[column];
-        return step;
     }
 
     int walk(CONTEXT& context, std::array<std::uint64_t, WorkerDepth>& frames) {
@@ -120,43 +93,21 @@ struct Sampler {
             stackHigh = 0;
             ReadableStackRegion(context.Rsp, stackLow, stackHigh);
         }
-        const bool dwarf = stackHigh != 0 && context.Rsp >= stackLow && context.Rsp < stackHigh;
-        int count = 0;
-        while (count < depth && context.Rip != 0) {
-            frames[count++] = context.Rip;
-            DWORD64 imageBase = 0;
-            if (auto* entry = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr)) {
-                PVOID handler = nullptr;
-                DWORD64 establisher = 0;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, entry, &context, &handler, &establisher, nullptr);
-                continue;
-            }
-            if (!dwarf) break;
-            const auto step = stepDwarf(context, count == 1);
-            if (step == DwarfFrames::Step::Stepped) continue;
-            std::uint64_t returnAddress = 0;
-            if (step == DwarfFrames::Step::Failed || count != 1 || !readStack(context.Rsp, returnAddress) || !hasUnwindData(returnAddress)) break;
-            context.Rip = returnAddress;
-            context.Rsp += sizeof(returnAddress);
-        }
-        return count;
+        const auto count = WalkNativeStack(context, true, stackLow, stackHigh, std::span(frames.data(), static_cast<std::size_t>(depth)), [this](std::uint64_t pc) {
+            const auto* module = moduleOf(pc);
+            MEMORY_BASIC_INFORMATION memory{};
+            if (module == nullptr && VirtualQuery(reinterpret_cast<LPCVOID>(pc), &memory, sizeof(memory)) != 0 && memory.Type == MEM_IMAGE) pendingModule = reinterpret_cast<std::uint64_t>(memory.AllocationBase);
+            return module;
+        });
+        return static_cast<int>(count);
     }
 
     void indexModule() {
         const auto base = std::exchange(pendingModule, 0);
         if (moduleOf(base) != nullptr) return;
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-        const auto* sections = IMAGE_FIRST_SECTION(nt);
-        const DwarfFrames::Byte* frames = nullptr;
-        const DwarfFrames::Byte* framesEnd = nullptr;
-        for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
-            if (std::memcmp(sections[index].Name, ".ehfram", 8) != 0) continue;
-            frames = reinterpret_cast<const DwarfFrames::Byte*>(base + sections[index].VirtualAddress);
-            framesEnd = frames + sections[index].Misc.VirtualSize;
-        }
+        const auto image = DwarfImage::At(base);
         const auto at = std::upper_bound(modules.begin(), modules.end(), base, [](std::uint64_t value, const DwarfFrames& module) { return value < module.Base(); });
-        modules.emplace(at, base, base + nt->OptionalHeader.SizeOfImage, frames, framesEnd);
+        modules.emplace(at, image.base, image.end, image.frames, image.framesEnd);
     }
 
     void sample() {

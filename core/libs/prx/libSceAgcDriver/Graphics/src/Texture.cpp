@@ -2259,6 +2259,12 @@ public:
         return !textures.empty() && Overlaps(ranges, address, bytes);
     }
     std::uint64_t Version() const { return version; }
+    std::uint64_t Changes() const { return changes.load(std::memory_order_acquire); }
+    std::shared_ptr<const Ranges> CurrentRanges() {
+        if (indexed != version) rebuild();
+        const auto current = published.load(std::memory_order_acquire);
+        return std::shared_ptr<const Ranges>(current, &current->ranges);
+    }
     bool SurelyClear(std::uint64_t address, std::size_t bytes) const {
         const auto current = published.load(std::memory_order_acquire);
         return current != nullptr && current->version == changes.load(std::memory_order_acquire) && !Overlaps(current->ranges, address, bytes);
@@ -7025,6 +7031,18 @@ std::uint64_t StorageTexture::PendingSerial() {
 bool StorageTexture::PendingClearOnThread(std::uint64_t address, std::size_t bytes) {
     auto& pending = Pending();
     return pending.textures.ClearOnThread(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0;
+}
+
+std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> StorageTexture::PendingExtents(std::uint64_t& version, std::vector<std::pair<std::uint64_t, std::uint64_t>>& flushing) {
+    auto& pending = Pending();
+    std::lock_guard lock(pending.mutex);
+    version = pending.textures.Changes();
+    for (const auto* texture : pending.flushing) flushing.emplace_back(texture->descriptor.baseAddress, texture->descriptor.baseAddress + texture->guestBytes);
+    return pending.textures.CurrentRanges();
+}
+
+std::uint64_t StorageTexture::PendingVersion() {
+    return Pending().textures.Changes();
 }
 
 void StorageTexture::NoteProved() const {

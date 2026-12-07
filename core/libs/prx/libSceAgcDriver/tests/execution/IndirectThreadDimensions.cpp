@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include <SDL_loadso.h>
@@ -215,31 +216,43 @@ int main() {
         }
         if (gpuThreadDimensions) {
             if (gpuIndirect) {
+                const bool skippedPrebuild = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
                 WarmAddressWriter(*slot);
                 for (const auto initiator : {GroupCounts, ThreadDimensions}) {
                     const std::string mode = (initiator & 0x20u) != 0 ? "thread dimensions" : "group counts";
-                    const auto beforeEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+                    if (skippedPrebuild) AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+                    const auto beforeEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
                     const auto beforeEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
                     for (std::size_t axis = 0; axis < 3; ++axis) {
                         Shape empty{"cold empty GPU indirect", {1u, 1u, 1u}, {1u, 1u, 1u}};
                         empty.threads[axis] = 0;
                         RunSubmitted(*slot, empty, true, initiator, {0xffffffffu, 0xffffffffu, 0xffffffffu});
                     }
-                    const auto emptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeEmptyPipelines;
+                    if (skippedPrebuild) AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+                    const auto afterEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                    const auto emptyCreated = afterEmptyPipelines.created - beforeEmptyPipelines.created;
+                    const auto emptyAhead = afterEmptyPipelines.ahead - beforeEmptyPipelines.ahead;
                     const auto afterEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
-                    Require(emptyCreated == 0, "cold empty GPU indirect (" + mode + ") created " + std::to_string(emptyCreated) + " compute pipelines");
-                    Require(afterEmptyCold.checked - beforeEmptyCold.checked == 3u, "cold empty GPU indirect (" + mode + ") checked " + std::to_string(afterEmptyCold.checked - beforeEmptyCold.checked) + " times, expected 3");
-                    Require(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped == 3u, "cold empty GPU indirect (" + mode + ") skipped " + std::to_string(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped) + " times, expected 3");
+                    const auto emptyChecked = afterEmptyCold.checked - beforeEmptyCold.checked;
+                    if (skippedPrebuild) {
+                        Require(emptyCreated == 1u && emptyAhead == 1u, "cold empty GPU indirect (" + mode + ") created " + std::to_string(emptyCreated) + " compute pipelines, " + std::to_string(emptyAhead) + " in the background, expected one background prebuild");
+                        Require(emptyChecked >= 1u && emptyChecked <= 3u, "cold empty GPU indirect (" + mode + ") checked " + std::to_string(emptyChecked) + " times, expected 1 to 3");
+                    } else {
+                        Require(emptyCreated == 0, "cold empty GPU indirect (" + mode + ") created " + std::to_string(emptyCreated) + " compute pipelines");
+                        Require(emptyChecked == 3u, "cold empty GPU indirect (" + mode + ") checked " + std::to_string(emptyChecked) + " times, expected 3");
+                    }
+                    Require(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped == emptyChecked, "cold empty GPU indirect (" + mode + ") skipped " + std::to_string(afterEmptyCold.emptySkipped - beforeEmptyCold.emptySkipped) + " times, expected " + std::to_string(emptyChecked));
                     Require(afterEmptyCold.nonEmpty == beforeEmptyCold.nonEmpty && afterEmptyCold.unreadable == beforeEmptyCold.unreadable, "cold empty GPU indirect (" + mode + ") had unexpected non-empty or unreadable outcomes");
 
+                    const std::uint64_t coldBuilds = skippedPrebuild ? 0u : 1u;
                     const auto beforeNonEmptyPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
                     const auto beforeNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
                     RunSubmitted(*slot, Shape{"cold non-empty GPU indirect", {1u, 1u, 1u}, {1u, 1u, 1u}}, true, initiator, {0u, 0u, 0u});
                     const auto nonEmptyCreated = AgcDriver::VulkanDevice::ComputePipelineCounts().created - beforeNonEmptyPipelines;
                     const auto afterNonEmptyCold = AgcDriver::VulkanDevice::ColdIndirectCounts();
-                    Require(nonEmptyCreated == 1u, "cold non-empty GPU indirect (" + mode + ") created " + std::to_string(nonEmptyCreated) + " compute pipelines, expected 1");
-                    Require(afterNonEmptyCold.checked - beforeNonEmptyCold.checked == 1u, "cold non-empty GPU indirect (" + mode + ") checked " + std::to_string(afterNonEmptyCold.checked - beforeNonEmptyCold.checked) + " times, expected 1");
-                    Require(afterNonEmptyCold.nonEmpty - beforeNonEmptyCold.nonEmpty == 1u, "cold non-empty GPU indirect (" + mode + ") nonEmpty count did not increment");
+                    Require(nonEmptyCreated == coldBuilds, "cold non-empty GPU indirect (" + mode + ") created " + std::to_string(nonEmptyCreated) + " compute pipelines, expected " + std::to_string(coldBuilds));
+                    Require(afterNonEmptyCold.checked - beforeNonEmptyCold.checked == coldBuilds, "cold non-empty GPU indirect (" + mode + ") checked " + std::to_string(afterNonEmptyCold.checked - beforeNonEmptyCold.checked) + " times, expected " + std::to_string(coldBuilds));
+                    Require(afterNonEmptyCold.nonEmpty - beforeNonEmptyCold.nonEmpty == coldBuilds, "cold non-empty GPU indirect (" + mode + ") counted " + std::to_string(afterNonEmptyCold.nonEmpty - beforeNonEmptyCold.nonEmpty) + " non-empty checks, expected " + std::to_string(coldBuilds));
                     Require(afterNonEmptyCold.emptySkipped == beforeNonEmptyCold.emptySkipped && afterNonEmptyCold.unreadable == beforeNonEmptyCold.unreadable, "cold non-empty GPU indirect (" + mode + ") had unexpected skip or unreadable outcome");
 
                     const auto beforeWarmPipelines = AgcDriver::VulkanDevice::ComputePipelineCounts().created;

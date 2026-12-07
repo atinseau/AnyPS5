@@ -72,6 +72,17 @@ struct CaptureProfile {
     std::atomic<std::uint64_t> suppliedShared{0};
     std::atomic<std::uint64_t> suppliedCopied{0};
     std::atomic<std::uint64_t> suppliedSpilled{0};
+    std::atomic<std::uint64_t> sharedOverPages{0};
+    std::atomic<std::uint64_t> pageWordsMoved{0};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ShaderMemory::PageShare::Count)> pagesHeld{};
+    std::atomic<std::uint64_t> supplyVerified{0};
+    std::atomic<std::uint64_t> supplyMismatches{0};
+    std::atomic<std::uint64_t> suppliedChecked{0};
+    std::atomic<std::uint64_t> suppliedCheckedWords{0};
+    std::atomic<std::uint64_t> suppliedStale{0};
+    std::atomic<std::uint64_t> suppliedStaleWords{0};
+    std::atomic<std::uint64_t> stampsOverStale{0};
+    std::atomic<std::uint64_t> stampsRefused{0};
     std::atomic<std::uint64_t> vouchCalls{0};
     std::atomic<std::uint64_t> vouchedBlocks{0};
     std::atomic<std::uint64_t> refusedBlocks{0};
@@ -203,6 +214,56 @@ bool RunsOverlap(const GuestRuns& left, const GuestRuns& right) {
         else ++b;
     }
     return false;
+}
+
+bool RunsMatchGuest(const ShaderRecompiler::SrtGuestWords& words, std::uint64_t begin, std::uint64_t end) {
+    std::size_t at = 0;
+    for (const auto& [address, count] : words.runs) {
+        const auto from = std::max(address, begin);
+        const auto to = std::min(address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t), end);
+        if (from < to) {
+            const auto first = static_cast<std::size_t>((from - address) / sizeof(std::uint32_t));
+            const auto last = static_cast<std::size_t>((to - address + sizeof(std::uint32_t) - 1u) / sizeof(std::uint32_t));
+            const auto bytes = std::as_bytes(std::span(words.words).subspan(at + first, last - first));
+            if (GuestMemory::CompareMapped(address + first * sizeof(std::uint32_t), bytes) != GuestMemory::Compare::Equal) return false;
+        }
+        at += count;
+    }
+    return true;
+}
+
+std::uint64_t SharedSupplyVerifyEvery() {
+    static const std::uint64_t every = [] {
+        const char* text = std::getenv("APS5_VERIFY_SHARE_SUPPLIED_WORDS");
+        return text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
+    }();
+    return every;
+}
+
+void ReportSupplyMismatch(const ShaderRecompiler::SrtGuestWords& words) {
+    const auto mismatches = CaptureTotals().supplyMismatches.fetch_add(1, std::memory_order_relaxed);
+    if (mismatches >= 32u) return;
+    AgcDriver::ProfilePrint_nid_no_patch("[supply] MISMATCH: %zu reused table words from 0x%llx, shared over fetched pages, differ from the words their copy left in the pages\n", words.words.size(), static_cast<unsigned long long>(words.runs.front().first));
+}
+
+template<typename TPages, typename TVisit>
+bool VisitRunPages(const TPages& pages, std::size_t fetched, std::uint64_t pageBytes, const ShaderRecompiler::SrtGuestWords& words, TVisit&& visit) {
+    std::size_t at = 0;
+    std::size_t position = fetched;
+    for (const auto& [address, count] : words.runs) {
+        const auto runEnd = address + static_cast<std::uint64_t>(count) * sizeof(std::uint32_t);
+        while (position != pages.size() && pages[position].first + pageBytes <= address) ++position;
+        for (auto index = position; index != pages.size() && pages[index].first < runEnd; ++index) {
+            const std::uint64_t base = pages[index].first;
+            const auto from = std::max<std::uint64_t>(address, base);
+            const auto first = static_cast<std::size_t>((from - base) / sizeof(std::uint32_t));
+            const auto last = static_cast<std::size_t>((std::min<std::uint64_t>(runEnd, base + pageBytes) - base) / sizeof(std::uint32_t));
+            const auto* values = words.words.data() + at + static_cast<std::size_t>((from - address) / sizeof(std::uint32_t));
+            if (!visit(*pages[index].second, first, last, values)) return false;
+        }
+        at += count;
+    }
+    return true;
 }
 
 template<typename TPage>
@@ -744,6 +805,13 @@ ShaderRecompiler::SrtWriteStamp ShaderMemory::stampWrites(void* context, std::ui
     const auto generation = GuestMemory::CollectWrites(address, static_cast<std::size_t>(bytes));
     if (generation == 0) return {};
     if (self.pendingSpan != nullptr && self.pendingSpan(address, static_cast<std::size_t>(bytes), {}) != PendingWrite::None) return {};
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::StampSuppliedWords) && !self.suppliedMatchGuest(address, address + bytes)) {
+        auto& totals = CaptureTotals();
+        const auto over = totals.stampsOverStale.fetch_add(1, std::memory_order_relaxed);
+        if (over < 32u) AgcDriver::ProfilePrint_nid_no_patch("[supply] STAMP OVER STALE: a write stamp over 0x%llx-0x%llx was asked while a reused table column the capture holds differs from guest memory there\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(address + bytes));
+        totals.stampsRefused.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
     if (anyFetched) {
         std::array<std::uint32_t, PageWords> current{};
         for (auto index = fetched; index < self.pages.size() && self.pages[index].first < address + bytes; ++index) {
@@ -768,6 +836,12 @@ bool ShaderMemory::Vouched(PendingWriteQuery pending, std::uint64_t address, std
 
 bool ShaderMemory::unchangedSince(void* context, std::uint64_t address, std::uint64_t bytes, const ShaderRecompiler::SrtWriteStamp& stamp) {
     return Vouched(static_cast<const ShaderMemory*>(context)->pendingSpan, address, bytes, stamp);
+}
+
+std::uint64_t ShaderMemory::layoutGeneration(void* context, std::uint64_t address, std::uint64_t bytes) {
+    const auto& self = *static_cast<const ShaderMemory*>(context);
+    if (address > std::numeric_limits<std::uint64_t>::max() - bytes || self.overlapsInitial(address, address + bytes)) return 0;
+    return GuestAllocations::GuestAllocationsGeneration_nid_postfix();
 }
 
 bool ShaderMemory::place(std::uint64_t address, const std::uint32_t* values, std::uint64_t count, bool overwrite, bool recent) {
@@ -850,10 +924,21 @@ bool ShaderMemory::supplyWords(void* context, const std::shared_ptr<const Shader
         totals.suppliedShared += total;
         return true;
     }
+    if (Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::CheckSuppliedWords)) {
+        totals.suppliedChecked.fetch_add(1, std::memory_order_relaxed);
+        totals.suppliedCheckedWords.fetch_add(total, std::memory_order_relaxed);
+        if (!RunsMatchGuest(*words, begin, end)) {
+            const auto stale = totals.suppliedStale.fetch_add(1, std::memory_order_relaxed);
+            totals.suppliedStaleWords.fetch_add(total, std::memory_order_relaxed);
+            if (stale < 32u) AgcDriver::ProfilePrint_nid_no_patch("[supply] STALE: %llu reused table words at 0x%llx-0x%llx differ from guest memory although their write stamp holds; the column is read again\n", static_cast<unsigned long long>(total), static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end));
+            return false;
+        }
+    }
     const auto fetched = self.pageAtOrAfter(begin & ~static_cast<std::uint64_t>(PageBytes - 1));
     const bool paged = fetched != self.pages.size() && self.pages[fetched].first < end;
     const bool overlapping = std::any_of(self.supplied.begin(), self.supplied.end(), [&](const Supplied& entry) { return entry.begin < end && begin < entry.end && RunsOverlap(entry.words->runs, words->runs); });
-    if (paged || overlapping) {
+    const auto sharing = paged && !overlapping ? self.shareOverPages(*words, fetched) : OverPages::Copy;
+    if ((paged || overlapping) && sharing != OverPages::Share) {
         for (std::size_t index = self.supplied.size(); index-- > 0;) {
             const auto& entry = self.supplied[index];
             if (entry.begin < end && begin < entry.end && RunsOverlap(entry.words->runs, words->runs)) self.spill(index);
@@ -864,6 +949,7 @@ bool ShaderMemory::supplyWords(void* context, const std::shared_ptr<const Shader
             at += count;
         }
         totals.suppliedCopied += total;
+        if (sharing == OverPages::Verify && !self.pagesMatch(*words)) ReportSupplyMismatch(*words);
         return true;
     }
     const auto spanBegin = begin & ~static_cast<std::uint64_t>(PageBytes - 1);
@@ -882,9 +968,72 @@ bool ShaderMemory::supplyWords(void* context, const std::shared_ptr<const Shader
         }
         if (!GuestMemory::Accessible(reinterpret_cast<const void*>(first), static_cast<std::size_t>(past - first))) return false;
     }
+    if (sharing == OverPages::Share) {
+        totals.pageWordsMoved.fetch_add(self.movePageMarks(*words, fetched), std::memory_order_relaxed);
+        totals.sharedOverPages.fetch_add(1, std::memory_order_relaxed);
+    }
     self.supplied.push_back({words, begin, end, true});
     totals.suppliedShared += total;
     return true;
+}
+
+ShaderMemory::PageShare ShaderMemory::pagesHold(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched) const {
+    auto held = PageShare::Shared;
+    VisitRunPages(pages, fetched, PageBytes, words, [&](const Page& page, std::size_t first, std::size_t last, const std::uint32_t* values) {
+        if (page.wordwise) held = PageShare::Wordwise;
+        for (std::size_t word = first; word < last && held == PageShare::Shared; ++word) {
+            if (page.kept.Test(word)) held = PageShare::Kept;
+            else if (page.valid.Test(word) && page.words[word] != values[word - first]) held = PageShare::Differs;
+        }
+        return held == PageShare::Shared;
+    });
+    return held;
+}
+
+ShaderMemory::OverPages ShaderMemory::shareOverPages(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched) const {
+    if (!Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ShareSuppliedWords)) return OverPages::Copy;
+    auto& totals = CaptureTotals();
+    const auto held = pagesHold(words, fetched);
+    const auto chance = totals.pagesHeld[static_cast<std::size_t>(held)].fetch_add(1, std::memory_order_relaxed);
+    if (held != PageShare::Shared) return OverPages::Copy;
+    const auto every = SharedSupplyVerifyEvery();
+    if (every == 0 || chance % every != 0) return OverPages::Share;
+    totals.supplyVerified.fetch_add(1, std::memory_order_relaxed);
+    return OverPages::Verify;
+}
+
+std::uint64_t ShaderMemory::movePageMarks(const ShaderRecompiler::SrtGuestWords& words, std::size_t fetched) {
+    std::uint64_t moved = 0;
+    VisitRunPages(pages, fetched, PageBytes, words, [&](Page& page, std::size_t first, std::size_t last, const std::uint32_t*) {
+        for (std::size_t word = first; word < last; ++word) {
+            moved += page.read.Test(word) ? 1u : 0u;
+            page.read.Clear(word);
+            page.recent.Clear(word);
+        }
+        return true;
+    });
+    return moved;
+}
+
+bool ShaderMemory::pagesMatch(const ShaderRecompiler::SrtGuestWords& words) const {
+    std::size_t at = 0;
+    for (const auto& [address, count] : words.runs) {
+        for (std::uint32_t word = 0; word < count; ++word) {
+            const auto wordAddress = address + static_cast<std::uint64_t>(word) * sizeof(std::uint32_t);
+            const auto base = wordAddress & ~static_cast<std::uint64_t>(PageBytes - 1);
+            const auto position = pageAtOrAfter(base);
+            if (position == pages.size() || pages[position].first != base) return false;
+            const auto& page = *pages[position].second;
+            const auto index = static_cast<std::size_t>((wordAddress - base) / sizeof(std::uint32_t));
+            if (!page.valid.Test(index) || !page.read.Test(index) || page.words[index] != words.words[at + word]) return false;
+        }
+        at += count;
+    }
+    return true;
+}
+
+bool ShaderMemory::suppliedMatchGuest(std::uint64_t begin, std::uint64_t end) const {
+    return std::all_of(supplied.begin(), supplied.end(), [&](const Supplied& entry) { return entry.end <= begin || end <= entry.begin || RunsMatchGuest(*entry.words, begin, end); });
 }
 
 ShaderMemory::KnownValueCounts ShaderMemory::KnownValues() {
@@ -904,7 +1053,8 @@ ShaderMemory::VouchCounts ShaderMemory::Vouches() {
 
 ShaderMemory::SupplyCounts ShaderMemory::Supplies() {
     auto& totals = CaptureTotals();
-    return {totals.suppliedShared.load(std::memory_order_relaxed), totals.suppliedCopied.load(std::memory_order_relaxed), totals.suppliedSpilled.load(std::memory_order_relaxed)};
+    const auto held = [&](PageShare outcome) { return totals.pagesHeld[static_cast<std::size_t>(outcome)].load(std::memory_order_relaxed); };
+    return {totals.suppliedShared.load(std::memory_order_relaxed), totals.suppliedCopied.load(std::memory_order_relaxed), totals.suppliedSpilled.load(std::memory_order_relaxed), totals.sharedOverPages.load(std::memory_order_relaxed), totals.pageWordsMoved.load(std::memory_order_relaxed), held(PageShare::Wordwise), held(PageShare::Kept), held(PageShare::Differs), totals.supplyVerified.load(std::memory_order_relaxed), totals.supplyMismatches.load(std::memory_order_relaxed), totals.suppliedChecked.load(std::memory_order_relaxed), totals.suppliedCheckedWords.load(std::memory_order_relaxed), totals.suppliedStale.load(std::memory_order_relaxed), totals.suppliedStaleWords.load(std::memory_order_relaxed), totals.stampsOverStale.load(std::memory_order_relaxed), totals.stampsRefused.load(std::memory_order_relaxed)};
 }
 
 std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> ShaderMemory::SuppliedBlocks() const {
@@ -965,6 +1115,8 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
+    runtime.layoutGeneration = &layoutGeneration;
+    runtime.layoutColumns = Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::BindlessLayoutColumns);
     auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
     if (profile) {
@@ -989,6 +1141,8 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
             const auto evaluateNs = ShaderRecompiler::ResourceMaterializer::EvaluateNanoseconds();
             const auto walkNs = captureNs > resolveNs + pageNs + wordNs + specializationNs ? captureNs - resolveNs - pageNs - wordNs - specializationNs : 0;
             AgcDriver::ProfilePrint_nid_no_patch( "[capture] %llu captures: %llu word reads, %llu pages fetched (%llu read word by word over pending GPU writes: %llu words waited %.2f s, %llu read raw on evidence, %llu verified with %llu mismatches, %llu served from known values (%llu verified, %llu mismatches), %llu hook reads not observed: no GPU wait, %llu branch condition reads over pending GPU writes left the branch unpruned instead of waiting, %llu captures redone waiting after one failed), capture (plan lookup + materialize) %.1f s, %llu KiB registered code this capture; sub-phases (s, us per capture): source resolve %.2f/%.1f, walk %.2f/%.1f, specialization (every materialize) %.2f/%.1f, page reads %.2f/%.1f, word reads %.2f/%.1f, hook GPU waits inside %.2f/%.1f, materialize %.2f/%.1f (SRT evaluate %.2f/%.1f); source handle memo %llu hits, %llu resolves\n", static_cast<unsigned long long>(totals.captures.load()), static_cast<unsigned long long>(totals.reads.load()), static_cast<unsigned long long>(totals.pages.load()), static_cast<unsigned long long>(totals.pagesWordwise.load()), static_cast<unsigned long long>(totals.wordWaits.load()), totals.wordWaitNanoseconds.load() / 1e9, static_cast<unsigned long long>(totals.wordsRaw.load()), static_cast<unsigned long long>(totals.wordsVerified.load()), static_cast<unsigned long long>(totals.wordMismatches.load()), static_cast<unsigned long long>(totals.wordsKnown.load()), static_cast<unsigned long long>(totals.wordsKnownVerified.load()), static_cast<unsigned long long>(totals.wordsKnownMismatches.load()), static_cast<unsigned long long>(totals.observationsSkipped.load()), static_cast<unsigned long long>(totals.branchReadsRefused.load()), static_cast<unsigned long long>(totals.branchCapturesRedone.load()), captureNs / 1e9, static_cast<unsigned long long>(initialBytes / 1024), resolveNs / 1e9, resolveNs / captures / 1e3, walkNs / 1e9, walkNs / captures / 1e3, specializationNs / 1e9, specializationNs / captures / 1e3, pageNs / 1e9, pageNs / captures / 1e3, wordNs / 1e9, wordNs / captures / 1e3, hookNs / 1e9, hookNs / captures / 1e3, materializeNs / 1e9, materializeNs / captures / 1e3, evaluateNs / 1e9, evaluateNs / captures / 1e3, static_cast<unsigned long long>(totals.handleHits.load()), static_cast<unsigned long long>(totals.handleMisses.load()));
+            const auto supplies = Supplies();
+            AgcDriver::ProfilePrint_nid_no_patch("[supply] (cumulative): reused table words shared %llu, copied %llu, spilled %llu; APS5_SHARE_SUPPLIED_WORDS %s: %llu blocks shared over fetched pages (%llu page words moved to them), copied for a word-wise page %llu, kept words %llu, a differing held word %llu; verified %llu (every %llu), %llu mismatches; APS5_CHECK_SUPPLIED_WORDS %s: %llu reused columns checked against guest memory (%llu words), %llu stale and read again (%llu words); %llu write stamps asked over a held reused column that differs from guest memory, APS5_STAMP_SUPPLIED_WORDS %s: %llu refused\n", static_cast<unsigned long long>(supplies.shared), static_cast<unsigned long long>(supplies.copied), static_cast<unsigned long long>(supplies.spilled), Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::ShareSuppliedWords) ? "set" : "unset", static_cast<unsigned long long>(supplies.sharedOverPages), static_cast<unsigned long long>(supplies.pageWordsMoved), static_cast<unsigned long long>(supplies.refusedWordwise), static_cast<unsigned long long>(supplies.refusedKept), static_cast<unsigned long long>(supplies.refusedDiffering), static_cast<unsigned long long>(supplies.verified), static_cast<unsigned long long>(SharedSupplyVerifyEvery()), static_cast<unsigned long long>(supplies.mismatches), Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::CheckSuppliedWords) ? "set" : "unset", static_cast<unsigned long long>(supplies.checked), static_cast<unsigned long long>(supplies.checkedWords), static_cast<unsigned long long>(supplies.stale), static_cast<unsigned long long>(supplies.staleWords), static_cast<unsigned long long>(supplies.stampsOverStale), Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::StampSuppliedWords) ? "set" : "unset", static_cast<unsigned long long>(supplies.stampsRefused));
         }
     }
     return capture;

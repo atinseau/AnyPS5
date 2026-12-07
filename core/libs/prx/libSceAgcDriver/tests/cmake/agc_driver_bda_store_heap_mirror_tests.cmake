@@ -29,4 +29,10 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_bda_store_heap_mirror_store_pages_default PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_bda_device_tables COMMAND agc_driver_bda_store_heap_mirror_tests --device-tables)
+    set_tests_properties(agc_driver_bda_device_tables PROPERTIES ENVIRONMENT "APS5_DEVICE_BDA_TABLES=1" SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(agc_driver_bda_device_tables PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()

@@ -222,11 +222,12 @@ void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared
     }
     drained->Invalidate();
     const auto bytes = drained->Bytes();
-    const auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings->capacity)), rings->capacity);
+    auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings->capacity)), rings->capacity);
     std::lock_guard lock(rings->mutex);
     ++rings->drained;
     if (const auto found = rings->batches.find(drained.get()); found != rings->batches.end()) {
         if (found->second <= rings->presentedThrough) rings->lateMisses += decoded.written;
+        for (auto& miss : decoded.misses) miss.batch = found->second;
         rings->batches.erase(found);
     }
     if (decoded.dropped != 0u) rings->clearSeen = true;

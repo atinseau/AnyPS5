@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Idle compute pipeline eviction](../../../core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp) (libSceAgcDriver) - with `APS5_COMPUTE_PIPELINE_IDLE_SECONDS` set, a compute pipeline that only the device's table holds is destroyed by a scan made at a present, at most every 5 s, once it went unused for that many seconds and 2 presents, and is built again at its next use, from the pipeline binary store when it holds it (11 to 70 ms a pipeline for PPSA38500 on an RTX 4090 under Windows). The 2 presents follow the buffer pool's idle release and the 5 s interval is a choice; neither is measured against console behaviour. Prewarmed pipelines that were never used stay until the device is destroyed. A recipe that locks its pipeline while the scan evicts it records with it while the next ordinary dispatch builds a second copy. With `APS5_ASYNC_DRAW_COMPILE`, a dispatch whose evicted pipeline is not built again within `APS5_ASYNC_COMPUTE_WAIT_MS` is skipped.

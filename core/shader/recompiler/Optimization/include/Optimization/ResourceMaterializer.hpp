@@ -61,6 +61,7 @@ struct ImageTableReuseCounts {
     std::uint64_t columnHits = 0;
     std::uint64_t unassembled = 0;
     std::uint64_t unassembledMismatches = 0;
+    std::uint64_t layoutShared = 0;
 };
 
 struct BindlessFactsCounts {
@@ -105,6 +106,8 @@ public:
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
+    static bool CanDeferBindlessTableResolution(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot);
+    static bool LayoutColumnsBindless(const ShaderInfo& info, IrShaderStage stage, const ResourceSnapshot& snapshot, bool bindlessHeap);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey, bool* shared = nullptr, bool assemble = true);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0, bool assemble = true);
@@ -121,6 +124,7 @@ public:
     static BindlessFactsCounts BindlessFacts();
     [[nodiscard]] IrResourcePlan ExtractPlan(const IrProgram& program) const;
     static void CompactPlan(IrResourcePlan& plan);
+    static void DropIrStorage(IrResourcePlan& plan);
     void Materialize(const IrResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot) const;
     static std::uint64_t SpecializationNanoseconds();
     static ImageTableReuseCounts TableReuse();

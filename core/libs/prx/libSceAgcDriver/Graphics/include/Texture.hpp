@@ -401,6 +401,8 @@ public:
     // it was then.
     static std::uint64_t PendingSerial();
     static bool PendingClearOnThread(std::uint64_t address, std::size_t bytes);
+    static std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> PendingExtents(std::uint64_t& version, std::vector<std::pair<std::uint64_t, std::uint64_t>>& flushing);
+    static std::uint64_t PendingVersion();
     static std::uint64_t OwnPendingMoves();
     static std::uint64_t OwnRefreshWork();
     static void NoteRefreshWork();

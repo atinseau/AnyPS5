@@ -1,0 +1,10 @@
+add_test_executable(agc_gpu_mode_eligibility_tests EXCLUDE_FROM_ALL tests/GpuModeEligibility.cpp)
+target_sources(agc_gpu_mode_eligibility_tests PRIVATE Execution/src/Driver/Dispatch/GpuModeEligibility.cpp)
+target_include_directories(agc_gpu_mode_eligibility_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(agc_gpu_mode_eligibility_tests PRIVATE shader_recompiler_agc_driver libc)
+set_target_properties(agc_gpu_mode_eligibility_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_gpu_mode_eligibility_tests)
+
+if(BUILD_TESTING)
+    agc_add_default_test(agc_gpu_mode_eligibility_tests)
+endif()

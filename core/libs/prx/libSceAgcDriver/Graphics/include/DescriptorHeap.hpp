@@ -26,6 +26,11 @@ public:
         std::uint64_t sampledImages;
         std::uint64_t storageImages;
     };
+    struct LayoutDescription {
+        VkDescriptorSetLayoutCreateFlags flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        std::array<VkDescriptorSetLayoutBinding, static_cast<std::size_t>(Array::Count) + 1u> bindings{};
+        std::array<VkDescriptorBindingFlags, static_cast<std::size_t>(Array::Count) + 1u> bindingFlags{};
+    };
 
     DescriptorHeap(const Context& context, Capacities capacities);
     ~DescriptorHeap();
@@ -35,6 +40,7 @@ public:
     static Capacities DeviceCapacities(const Context& context);
     static StageReservation PerDrawReservation(const Context& context);
     static std::optional<std::string> Unfit(const Capacities& capacities);
+    LayoutDescription DescribeLayout(VkShaderStageFlags stages) const;
     VkDescriptorSetLayout Layout(VkShaderStageFlags stages);
     VkDescriptorSetLayout EmptyLayout();
     void SetHeader(VkBuffer buffer, VkDeviceSize bytes);

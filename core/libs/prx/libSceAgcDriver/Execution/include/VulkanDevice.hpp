@@ -104,6 +104,7 @@ public:
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     void AbandonComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
+    void ReleaseComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
     bool AwaitComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader, std::chrono::steady_clock::time_point deadline);
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
@@ -353,6 +354,9 @@ public:
         std::uint64_t checked, presyncs, keyChecks, keyWaits;
     };
     static PresyncStatistics PresyncCounts();
+    enum HeldPhase : std::size_t { HeldReap, HeldAddressSpace, HeldStageA, HeldImages, HeldUpload, HeldDescriptors, HeldBdaOther, HeldRevalidate, HeldFullBuild, HeldCacheInsert, HeldResourcesOther, HeldProof, HeldPipeline, HeldDecide, HeldArgumentRead, HeldRecord, HeldSync, HeldHookWaits, HeldPhaseCount };
+    static const char* HeldPhaseName(std::size_t phase);
+    static std::array<double, HeldPhaseCount> TakeThreadHeldPhases();
     static std::uint64_t UpscaledPresents();
     // Stage A of a dispatch's resource build, run WITHOUT GuestMemory::GpuMutex before Dispatch or
     // DispatchIndirect: the binding plan, data buffers, imports already serving the guest buffers,
@@ -439,6 +443,7 @@ public:
     bool PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
     bool PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued = false);
     bool QueueGraphicsLibrariesAhead(std::span<const Graphics::CompiledShader> shaders);
+    void QueueGraphicsPipelineAhead(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
     struct GraphicsLibraryVisits {
         std::uint64_t queued, builtAhead, takenOver;
     };

@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -534,6 +535,40 @@ void OverflowedHistory(AgcDriver::VulkanDevice& device) {
     Require(GuestMemory::SubscriptionBumpsSince(*subscription, settled, plain, lookup) && plain == std::vector<std::uint64_t>{GuestMemory::WriteBlockOf(base + 2u * BlockBytes)} && lookup.empty(), "overflow: after the overflow cleared, a new bump of block 2 was not listed by itself");
 }
 
+void DeduplicatedHistory(AgcDriver::VulkanDevice& device) {
+    static_cast<void>(device);
+    GuestBlocks blocks(3u * BlockBytes);
+    const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(blocks.base));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> ranges{{{base, base + 3u * BlockBytes}}};
+    const auto subscription = GuestMemory::SubscribeWrites(ranges, true);
+    const auto bump = [&](std::uint64_t block) { GuestMemory::NoteGpuPending(base + block * BlockBytes, 4u); };
+    const auto blockAt = [&](std::uint64_t block) { return GuestMemory::WriteBlockOf(base + block * BlockBytes); };
+    std::vector<std::uint64_t> plain;
+    std::vector<std::uint64_t> lookup;
+    const auto receipt = GuestMemory::SubscriptionGeneration(*subscription);
+    for (std::uint64_t round = 0; round < 4096u; ++round) bump(round % 2u);
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(0), blockAt(1)} && lookup.empty(), "deduplicated: 4,096 alternating bumps over two blocks were not listed as exactly those two blocks (" + std::to_string(plain.size()) + " listed)");
+    const auto mark = GuestMemory::SubscriptionGeneration(*subscription);
+    bump(1u);
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a block bumped again after a mark was not listed by itself since the mark (" + std::to_string(plain.size()) + " listed)");
+    GuestMemory::TrimSubscriptionBumps(*subscription, mark);
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(1)}, "deduplicated: a trim at the mark dropped the block bumped after it (" + std::to_string(plain.size()) + " listed)");
+    bool refused = false;
+    try {
+        static_cast<void>(GuestMemory::SubscriptionBumpsSince(*subscription, receipt, plain, lookup));
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    Require(refused, "deduplicated: asking for the bumps since a generation the subscription already trimmed was answered, though the trimmed blocks are no longer listed");
+    bump(0u);
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, mark, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(0), blockAt(1)}, "deduplicated: a block trimmed away and bumped again was not listed again (" + std::to_string(plain.size()) + " listed)");
+    const auto restarted = GuestMemory::RestartSubscription(*subscription);
+    Require(restarted == GuestMemory::SubscriptionGeneration(*subscription) && GuestMemory::SubscriptionBumpsSince(*subscription, restarted, plain, lookup) && plain.empty() && lookup.empty(), "deduplicated: a restart kept listed blocks");
+    bump(2u);
+    bump(2u);
+    Require(GuestMemory::SubscriptionBumpsSince(*subscription, restarted, plain, lookup) && plain == std::vector<std::uint64_t>{blockAt(2)} && lookup.empty(), "deduplicated: after a restart, two bumps of block 2 were not listed as block 2 alone");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -558,7 +593,7 @@ int main(int argc, char** argv) {
         TargetBytes = AgcDriver::Graphics::ColorTargetLayout(TargetWidth, TargetHeight, AgcDriver::Graphics::ColorTileMode::RenderTarget, 4).Bytes();
         GuestBlocks target((TargetBytes + BlockBytes - 1) / BlockBytes * BlockBytes);
         Target = &target;
-        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 12> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}}};
+        const std::array<std::pair<const char*, std::function<void(AgcDriver::VulkanDevice&)>>, 13> cases{{{"cpu", &CpuWrite}, {"table", &TableWord}, {"pending", &PendingWrite}, {"remap", &Remap}, {"compared", &Compared}, {"driver", &DriverStore}, {"unwatch", &UnwatchRange}, {"release", &Released}, {"import", &Imported}, {"rebound", &ReboundWithoutSnapshot}, {"array", &ArraySlices}, {"overflow", &OverflowedHistory}, {"deduplicated", &DeduplicatedHistory}}};
         for (const auto& [name, run] : cases) {
             if (!args.empty() && std::find(args.begin(), args.end(), name) == args.end()) continue;
             run(*device);

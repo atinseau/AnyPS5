@@ -1,11 +1,18 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+
 namespace AgcDriver::DriverDetail {
 
 bool Driver::traceBudget() {
+    static std::atomic<std::int64_t> window{-1};
     static std::atomic<int> lines{0};
-    return lines.fetch_add(1) < 600;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
+    if (auto current = window.load(std::memory_order_relaxed); current < now && window.compare_exchange_strong(current, now, std::memory_order_relaxed)) lines.store(0, std::memory_order_relaxed);
+    return lines.fetch_add(1, std::memory_order_relaxed) < 60;
 }
 
 void Driver::traceCapture(const char* what, std::uint64_t program, std::uint32_t queue, std::span<const ShaderRecompiler::MemoryRegion> regions, double waitedMs) {

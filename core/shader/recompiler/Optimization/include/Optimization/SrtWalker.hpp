@@ -66,6 +66,7 @@ using SrtMemorySupplier = bool (*)(void* userData, const std::shared_ptr<const S
 inline constexpr std::size_t SrtDescriptorForceSync = std::numeric_limits<std::size_t>::max();
 inline constexpr std::size_t SrtDescriptorEndForceSync = std::numeric_limits<std::size_t>::max() - 1u;
 using SrtDescriptorScope = std::uint64_t (*)(void* userData, std::size_t bytes);
+using SrtLayoutGeneration = std::uint64_t (*)(void* userData, std::uint64_t address, std::uint64_t bytes);
 
 struct SrtImageViewIdentity {
     std::uint64_t generation = 0;
@@ -93,7 +94,7 @@ using SrtSnapshotCurrent = bool (*)(void* userData, std::span<const RegisteredIm
 // flattened loop through `leaf`/`leafSlot` around that slot's evaluation, and every other raw read
 // address.
 struct SrtReadTrace {
-    const IrValue* leaf = nullptr;
+    const void* leaf = nullptr;
     std::uint32_t leafSlot = 0;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> leaves;
     std::vector<std::uint64_t> otherReads;
@@ -117,6 +118,9 @@ struct SrtRuntime {
     SrtImageViewNormalizer normalizeImageView = nullptr;
     SrtImageViewGeneration imageViewGeneration = nullptr;
     SrtSnapshotCurrent snapshotCurrent = nullptr;
+    SrtLayoutGeneration layoutGeneration = nullptr;
+    bool bindlessImages = false;
+    bool layoutColumns = false;
 };
 
 struct SrtForceSyncScope {
@@ -153,8 +157,8 @@ public:
     void BuildPlan(IrProgram& program) const;
     [[nodiscard]] bool ValidateRuntimeValue(const IrResourcePlan& program, const IrValue* value, RuntimeValueType type = RuntimeValueType::Any) const;
     void EvaluateUniformValues(const IrResourcePlan& program, std::span<IrValue* const> values, const SrtRuntime& runtime, std::span<std::uint32_t> results) const;
-    void EvaluateDescriptorSource(const IrResourcePlan& program, std::uint32_t source, const SrtRuntime& runtime, DescriptorValue& result) const;
-    void EvaluateDescriptorSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results) const;
+    void EvaluateDescriptorSource(const IrResourcePlan& program, std::uint32_t source, const SrtRuntime& runtime, DescriptorValue& result, std::uint32_t* nullRootReads = nullptr) const;
+    void EvaluateDescriptorSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::uint32_t* nullRootReads = nullptr) const;
     void EvaluateRuntimeSources(const IrResourcePlan& program, std::span<const std::uint32_t> sources, const SrtRuntime& runtime, std::vector<DescriptorValue>& results, std::vector<std::uint32_t>& flat, std::span<const std::uint8_t> cleanFlatSlots, std::vector<std::uint8_t>& activeSources, std::vector<SrtReadPoison>* poison = nullptr, std::uint32_t* nullRootReads = nullptr) const;
     void Walk(const IrResourcePlan& program, const SrtRuntime& runtime, std::vector<std::uint32_t>& flat) const;
 

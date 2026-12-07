@@ -746,6 +746,7 @@ int main(int argc, char** argv) {
         const bool storePages = argc > 1 && std::string_view(argv[1]) == "--store-pages";
         const bool storePagesDefault = argc > 1 && std::string_view(argv[1]) == "--store-pages-default";
         const bool outsideMutex = argc > 1 && std::string_view(argv[1]) == "--store-pages-outside-mutex";
+        const bool deviceTables = argc > 1 && std::string_view(argv[1]) == "--device-tables";
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
 #ifdef _WIN32
@@ -771,6 +772,23 @@ int main(int argc, char** argv) {
                 StorePageTests(*device);
             }
             std::puts("BDA store heap mirror store page tests passed");
+            return 0;
+        }
+        if (deviceTables) {
+            const auto context = device->graphicsContext();
+            constexpr VkMemoryPropertyFlags placed = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const auto types = std::span(context.memory.memoryTypes, context.memory.memoryTypeCount);
+            const bool offered = std::any_of(types.begin(), types.end(), [&](const VkMemoryType& type) { return (type.propertyFlags & placed) == placed; });
+            const auto before = AgcDriver::Graphics::BdaResources::TableCacheCounters();
+            for (const bool copyBacked : {false, true}) {
+                const AddressSpaceLimit limit(copyBacked ? 1 : 0);
+                WritableTests(*device);
+                MixedTests(*device);
+            }
+            const auto after = AgcDriver::Graphics::BdaResources::TableCacheCounters();
+            Require(after.deviceTables + after.deviceTableFallbacks > before.deviceTables + before.deviceTableFallbacks, "APS5_DEVICE_BDA_TABLES=1 built no BDA table through the switch");
+            Require(!offered || after.deviceTables > before.deviceTables, "APS5_DEVICE_BDA_TABLES=1 left every BDA table in host memory on a device with device-local host-visible memory");
+            std::puts("BDA store heap mirror device table tests passed");
             return 0;
         }
         if (outsideMutex) {

@@ -703,6 +703,19 @@ bool LiveUnitsClear(std::uint64_t address, std::size_t bytes) {
     return it == copy->ranges.end() || it->first >= end;
 }
 
+std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>> LiveUnitRanges(std::uint64_t& serial) {
+    serial = liveSerial.load(std::memory_order_acquire);
+    if (!UnitShadowEnabled()) return std::make_shared<const std::vector<std::pair<std::uint64_t, std::uint64_t>>>();
+    auto live = publishedLive.load(std::memory_order_acquire);
+    if (live == nullptr || live->serial != serial) live = currentLiveRanges();
+    serial = live->serial;
+    return std::shared_ptr<const std::vector<std::pair<std::uint64_t, std::uint64_t>>>(live, &live->ranges);
+}
+
+std::uint64_t LiveUnitSerial() {
+    return liveSerial.load(std::memory_order_acquire);
+}
+
 bool AnyPublishInProgress() {
     return publishesInProgress.load(std::memory_order_seq_cst) != 0;
 }

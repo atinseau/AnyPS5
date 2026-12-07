@@ -5,12 +5,16 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace AgcDriver {
 
@@ -116,6 +120,73 @@ private:
     Word end;
     std::vector<std::pair<Word, const Byte*>> index;
 };
+
+#ifdef _WIN32
+struct DwarfImage {
+    DwarfFrames::Word base = 0;
+    DwarfFrames::Word end = 0;
+    const DwarfFrames::Byte* frames = nullptr;
+    const DwarfFrames::Byte* framesEnd = nullptr;
+
+    static DwarfImage At(DwarfFrames::Word imageBase) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imageBase + dos->e_lfanew);
+        const auto* sections = IMAGE_FIRST_SECTION(nt);
+        DwarfImage image{imageBase, imageBase + nt->OptionalHeader.SizeOfImage};
+        for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+            if (std::memcmp(sections[index].Name, ".ehfram", 8) != 0) continue;
+            image.frames = reinterpret_cast<const DwarfFrames::Byte*>(imageBase + sections[index].VirtualAddress);
+            image.framesEnd = image.frames + sections[index].Misc.VirtualSize;
+        }
+        return image;
+    }
+
+    bool operator==(const DwarfImage&) const = default;
+};
+
+template<typename TModuleOf>
+std::size_t WalkNativeStack(CONTEXT& context, bool leaf, DwarfFrames::Word stackLow, DwarfFrames::Word stackHigh, std::span<std::uint64_t> frames, TModuleOf&& moduleOf) {
+    const auto read = [&](DwarfFrames::Word address, DwarfFrames::Word& value) {
+        if (stackHigh < stackLow + sizeof(value) || address < stackLow || address > stackHigh - sizeof(value)) return false;
+        std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+        return true;
+    };
+    const auto hasUnwindData = [&](DwarfFrames::Word pc) {
+        DWORD64 imageBase = 0;
+        if (RtlLookupFunctionEntry(pc, &imageBase, nullptr) != nullptr) return true;
+        const DwarfFrames* module = moduleOf(pc - 1);
+        return module != nullptr && module->Covers(pc - 1);
+    };
+    const bool dwarf = stackHigh != 0 && context.Rsp >= stackLow && context.Rsp < stackHigh;
+    std::size_t count = 0;
+    while (count < frames.size() && context.Rip != 0) {
+        frames[count++] = context.Rip;
+        DWORD64 imageBase = 0;
+        if (auto* entry = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr)) {
+            PVOID handler = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, entry, &context, &handler, &establisher, nullptr);
+            continue;
+        }
+        if (!dwarf) break;
+        const bool interrupted = leaf && count == 1;
+        const DwarfFrames* module = moduleOf(context.Rip - (interrupted ? 0 : 1));
+        if (module == nullptr) break;
+        DwarfFrames::Registers registers{context.Rax, context.Rdx, context.Rcx, context.Rbx, context.Rsi, context.Rdi, context.Rbp, context.Rsp, context.R8, context.R9, context.R10, context.R11, context.R12, context.R13, context.R14, context.R15, context.Rip};
+        const auto step = module->Unwind(registers, interrupted, read);
+        if (step == DwarfFrames::Step::Stepped) {
+            DWORD64* columns[] = {&context.Rax, &context.Rdx, &context.Rcx, &context.Rbx, &context.Rsi, &context.Rdi, &context.Rbp, &context.Rsp, &context.R8, &context.R9, &context.R10, &context.R11, &context.R12, &context.R13, &context.R14, &context.R15, &context.Rip};
+            for (std::size_t column = 0; column < registers.size(); ++column) *columns[column] = registers[column];
+            continue;
+        }
+        DwarfFrames::Word returnAddress = 0;
+        if (step == DwarfFrames::Step::Failed || !interrupted || !read(context.Rsp, returnAddress) || !hasUnwindData(returnAddress)) break;
+        context.Rip = returnAddress;
+        context.Rsp += sizeof(returnAddress);
+    }
+    return count;
+}
+#endif
 
 class CollapsedStacks {
 public:

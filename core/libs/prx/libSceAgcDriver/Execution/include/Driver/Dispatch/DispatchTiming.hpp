@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DISPATCHTIMING_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_DISPATCHTIMING_HPP
 
+#include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/GpuModeEligibility.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -8,6 +9,14 @@
 #include <cstdint>
 
 namespace AgcDriver::DriverDetail {
+
+struct ShortLockHeldTotals {
+    std::uint64_t holds = 0;
+    double heldMs = 0;
+    double subPhaseMs = 0;
+};
+
+ShortLockHeldTotals ShortLockHeldCounts();
 
 enum DriverPhase { PhasePrologue, PhaseKey, PhaseLookup, PhaseValidate, PhaseValidateWait, PhaseRelock, PhaseCapture, PhaseRecompile, PhaseInsert, PhaseQueuedLabels, PhaseSnapshots, PhasePrepareKey, PhasePrepareFind, PhasePreparePrecollect, PhasePreparePresync, PhasePrepareStageA, PhasePrepareOther, PhaseRecipePrecheck, PhaseLockWait, PhaseLabels, PhaseNoteWriters, PhaseDevice, PhaseTail, PhaseEpilogue, DriverPhaseCount };
 
@@ -33,7 +42,11 @@ struct PendingDispatchPhases {
     bool validated = false;
     std::array<double, DriverPhaseCount> ms{};
     std::chrono::steady_clock::time_point tailAt{};
+    GpuModeEvidence gpuMode;
 };
+
+void AddGpuModePacket(GpuModePacket packet, const GpuModeEvidence& evidence, double captureMs, double driverMs);
+void AddGpuModeDispatch(bool indirect, const PendingDispatchPhases& pending);
 
 struct DispatchPhaseTiming {
     bool profile;

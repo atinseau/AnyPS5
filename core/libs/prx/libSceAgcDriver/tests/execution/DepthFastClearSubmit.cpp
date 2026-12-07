@@ -483,6 +483,47 @@ void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& s
     Require(Draw(device, shaders, surface, {.depthTest = false, .stencilTest = true, .stencil = equalZero}) == Covered, "a depth and stencil fast clear (SMem 0) did not clear the stencil to 0");
 }
 
+void PresyncSettlesHtileWithoutTheLock(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
+    using AgcDriver::Graphics::Recorder;
+    auto& htile = NewBlock();
+    const Surface surface{NewBlock().Address(), 0, htile.Address(), false, VK_FORMAT_D32_SFLOAT};
+    Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "HTILE presync: a new depth surface was not cleared to DB_DEPTH_CLEAR (1.0)");
+    Require(Draw(device, shaders, surface, {}) == 0u, "HTILE presync: a draw at depth 0.5 passed LESS against the 0.5 written before it");
+    const auto context = device.graphicsContext();
+    Require(context.recorder != nullptr, "HTILE presync: the test device has no recorder");
+    const AgcDriver::Graphics::DepthTarget target{surface.depth, 0, {DepthFastClearHarness::Width, DepthFastClearHarness::Height}, surface.format, 1.0f, 0, surface.htile, false};
+    auto waits = Recorder::ThreadHookWaits();
+    AgcDriver::Graphics::PresyncClearedHtile(context, target);
+    Require(Recorder::ThreadHookWaits() == waits, "HTILE presync: the presync waited for the GPU with nothing recorded over the HTILE");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        RecordHtileWords(context, *context.recorder, htile, 0u);
+    }
+    AgcDriver::Graphics::PresyncClearedHtile(context, target);
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(!context.recorder->PendingWriteOverlaps(htile.Address(), HtileBytes), "HTILE presync: the presync did not settle the GPU write recorded over the HTILE");
+    }
+    waits = Recorder::ThreadHookWaits();
+    Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "HTILE presync: the bind after the presync did not take the clear the GPU wrote into the HTILE");
+    Require(Recorder::ThreadHookWaits() == waits, "HTILE presync: the bind after the presync waited for the GPU again");
+    Require(AllWords(WordsAt(htile, 0), 0xfffc000fu), "HTILE presync: the bind after the presync did not store the HTILE back as expanded (0xfffc000f)");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint32_t, 4> pattern{0u, 0u, 0u, 0u};
+        Require(device.FillBuffer(htile.Address(), HtileFillBytes, pattern), "HTILE presync: the fill of 0 over the HTILE was not recorded on the GPU");
+    }
+    waits = Recorder::ThreadHookWaits();
+    AgcDriver::Graphics::PresyncClearedHtile(context, target);
+    Require(Recorder::ThreadHookWaits() == waits, "HTILE presync: the presync waited for a fill recorded over the HTILE that the bind takes without waiting");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(context.recorder->PendingWriteOverlaps(htile.Address(), HtileBytes), "HTILE presync: the presync settled a fill recorded over the HTILE that the bind takes without waiting");
+    }
+    Require(Draw(device, shaders, surface, {.depthWrite = true}) == Covered, "HTILE presync: a fill of 0 left pending by the presync did not clear the depth to DB_DEPTH_CLEAR (1.0)");
+    Require(Recorder::ThreadHookWaits() == waits, "HTILE presync: the bind waited for the fill the presync left pending");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -506,6 +547,16 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto shaders = Compile(*device);
+        if (argc == 2 && std::string(argv[1]) == "--htile-presync") {
+            if (!StoresFills(*device, NewBlock())) {
+                std::puts("skipped HTILE presync: the Vulkan device cannot fill imported guest memory");
+                return VulkanTestSkipped;
+            }
+            PresyncSettlesHtileWithoutTheLock(*device, shaders);
+            LibcRunShutdown_nid_postfix();
+            std::puts("HTILE presync tests passed");
+            return 0;
+        }
         DmaFillClearsDepth(*device, shaders);
         DepthOnlyFillKeepsStencil(*device, shaders);
         DrawAfterFastClearExpandsHtile(*device, shaders);

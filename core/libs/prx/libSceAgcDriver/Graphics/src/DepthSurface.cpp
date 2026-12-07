@@ -3963,6 +3963,11 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
     std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
 }
 
+bool pendingHtileFills() {
+    static const bool enabled = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
+    return enabled;
+}
+
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
@@ -3981,8 +3986,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
             if (scanned != untrackedHtileScans().end() && scanned->second.bytes == bytes && scanned->second.stencil == target.htileStencil && scanned->second.stamp == *untracked) return 0;
         }
     }
-    static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
-    if (pending && pendingFills) {
+    if (pending && pendingHtileFills()) {
         std::lock_guard gpu(GuestMemory::GpuMutex());
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & HtileFillClears(*landed, target.htileStencil);
@@ -4587,6 +4591,19 @@ const char* DepthTargetObligation(const Context& context, const DepthTarget& tar
         if (const auto* owed = surface->MirrorStorage()->RefreshObligation()) return owed;
     }
     return nullptr;
+}
+
+void PresyncClearedHtile(const Context& context, const DepthTarget& target) {
+    if (target.htileAddress == 0 || RoutesToNativeDepthOwner(target)) return;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    if (!Recorder::SnapshotWriteOverlaps(target.htileAddress, bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(target.htileAddress), bytes, true) || copiedOver(target.htileAddress, bytes)) return;
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        auto* recorder = RecorderFor(context);
+        if (recorder == nullptr || !recorder->PendingWriteOverlaps(target.htileAddress, bytes)) return;
+        if (pendingHtileFills() && (htileAfterPendingFills(*recorder, target.htileAddress, bytes).has_value() || htileAfterMaskClear(*recorder, target, bytes).has_value())) return;
+    }
+    GuestMemory::FlushGpuWrites(target.htileAddress, bytes);
 }
 
 bool DepthTargetOverlaps(const DepthTarget& target, std::uint64_t address, std::uint64_t bytes) {

@@ -60,6 +60,13 @@ struct Counters {
     std::uint64_t prebuiltLoadNanoseconds = 0;
 };
 
+struct MappedSpecializedWords {
+    std::uint64_t modules = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t mapped = 0;
+    std::uint64_t released = 0;
+};
+
 [[nodiscard]] std::uint64_t SourceVersion();
 [[nodiscard]] std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32);
 
@@ -89,9 +96,13 @@ void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> va
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
 [[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, LoadStatus* outcome = nullptr);
+[[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, SharedSpirv& words, LoadStatus* outcome = nullptr);
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words);
 void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
+void ReleaseMappedAfterPipeline(const SharedSpirv& spirv) noexcept;
+[[nodiscard]] bool MapSpecializedWords();
+[[nodiscard]] MappedSpecializedWords MappedSpecializedTotals();
 void Shutdown();
 [[nodiscard]] unsigned Writers();
 [[nodiscard]] Counters Totals();
